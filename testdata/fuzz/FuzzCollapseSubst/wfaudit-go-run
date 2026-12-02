@@ -1,0 +1,2 @@
+go test fuzz v1
+string("env \"$(go -C \"${{ github.workspace }}/tools/fuzzrun\" tool -n github.com/go-fleettools/fuzzrun)\" run --time 3m")

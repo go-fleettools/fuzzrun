@@ -306,23 +306,141 @@ func words(s string) []string {
 	return out
 }
 
+// toolsFuzzrun reports whether the inside of a `$(...)` is exactly
+// `go [-C dir] tool -n PKG` with PKG named fuzzrun: the form `wfaudit --fix`
+// rewrites `go run …/fuzzrun@vX` to, which prints the built tool's path
+// (fuzzrun#18, fleettools wfaudit cmd/wfaudit/fix.go). `go tool` takes only -n
+// (go help tool: go tool [-n] command [args...]), so any other flag makes the
+// command fail and the line run `"" run`: not covered. Without -n the
+// substitution would run fuzzrun itself and execute its output: not covered.
+// The command word must be `go`, after at most an optional `env` and leading
+// NAME=value assignments (`wfaudit --fix` writes GOFLAGS="${GOFLAGS:+$GOFLAGS }-v"
+// there, fleettools#535): a command that merely mentions it is not one.
+func toolsFuzzrun(inner string) bool {
+	ws := words(inner) // no recursion: a nested substitution makes it not this form
+	i := 0
+	if i < len(ws) && ws[i] == "env" {
+		i++
+	}
+	for i < len(ws) && isAssignment(ws[i]) {
+		i++
+	}
+	if i >= len(ws) || ws[i] != "go" {
+		return false
+	}
+	ws = ws[i:]
+	i = 1
+	if i < len(ws) && ws[i] == "-C" {
+		i += 2
+	} else if i < len(ws) && strings.HasPrefix(ws[i], "-C=") {
+		i++
+	}
+	if i+3 != len(ws) || ws[i] != "tool" || ws[i+1] != "-n" {
+		return false
+	}
+	return programName(ws[i+2]) == "fuzzrun"
+}
+
+// isAssignment reports whether w is a shell variable assignment NAME=value,
+// NAME being [A-Za-z_][A-Za-z0-9_]* (POSIX Shell Command Language 2.9.1).
+func isAssignment(w string) bool {
+	eq := strings.IndexByte(w, '=')
+	if eq <= 0 {
+		return false
+	}
+	for k := 0; k < eq; k++ {
+		c := w[k]
+		if c != '_' && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (k == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// programName is the last path element of a word without its @version.
+func programName(w string) string {
+	base := w[strings.LastIndexByte(w, '/')+1:]
+	if at := strings.IndexByte(base, '@'); at >= 0 {
+		base = base[:at]
+	}
+	return base
+}
+
+// collapseSubst replaces each closed `$(...)` with one plain word, so that
+// quotes nested inside it ( "$(go -C "${{ github.workspace }}/tools/fuzzrun"
+// tool -n pkg)" ) do not unbalance words(). A substitution that runs the
+// fuzzrun tool becomes `fuzzrun`; any other becomes `SUBST`. An unclosed `$(` is
+// left as it is. Single and double quotes are tracked (a `$(` in '...' is
+// text; a `'` inside "..." is not a quote). One left-to-right pass with a stack
+// of open `$(`: every byte is read once, so a long run of unclosed `$(` is
+// linear. Only an outermost substitution is tested for fuzzrun.
+func collapseSubst(s string) string {
+	type frame struct {
+		start, outLen int
+		quote         byte
+	}
+	var st []frame
+	out := make([]byte, 0, len(s))
+	var quote byte
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\' && i+1 < len(s):
+			out = append(out, c)
+			i++
+			c = s[i]
+		case c == '$' && i+1 < len(s) && s[i+1] == '(':
+			st = append(st, frame{i, len(out), quote})
+			quote = 0
+			out = append(out, '$', '(')
+			i += 2
+			continue
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case c == ')' && len(st) > 0:
+			f := st[len(st)-1]
+			st = st[:len(st)-1]
+			quote = f.quote
+			out = out[:f.outLen]
+			if len(st) == 0 && toolsFuzzrun(s[f.start+2:i]) {
+				out = append(out, "fuzzrun"...)
+			} else {
+				out = append(out, "SUBST"...)
+			}
+			i++
+			continue
+		}
+		out = append(out, c)
+		i++
+	}
+	return string(out)
+}
+
+// shellWords is words() over the line with its command substitutions collapsed.
+func shellWords(s string) []string { return words(collapseSubst(s)) }
+
 // fuzzrunArgs reports whether seg invokes `fuzzrun run`, and returns the words
 // after `run`. The program is any word whose last path element is fuzzrun,
 // optionally with an @version — `fuzzrun`, `"$(go env GOPATH)/bin/fuzzrun"`,
-// `github.com/go-fleettools/fuzzrun@v0.7.0` — read through words(), so a quoted
-// path counts like a bare one (fuzzrun#18). Flags may sit between program and
-// verb; a word starting with # ends the command.
+// `github.com/go-fleettools/fuzzrun@v0.7.0`, `go -C tools/fuzzrun tool fuzzrun`,
+// `"$(go -C DIR tool -n github.com/go-fleettools/fuzzrun)"` — read through
+// shellWords(), so a quoted path counts like a bare one (fuzzrun#18). Flags may
+// sit between program and verb; a word starting with # ends the command.
 func fuzzrunArgs(seg string) ([]string, bool) {
-	ws := words(seg)
+	ws := shellWords(seg)
 	for i, w := range ws {
 		if strings.HasPrefix(w, "#") {
 			return nil, false
 		}
-		base := w[strings.LastIndexByte(w, '/')+1:]
-		if at := strings.IndexByte(base, '@'); at >= 0 {
-			base = base[:at]
-		}
-		if base != "fuzzrun" {
+		if programName(w) != "fuzzrun" {
 			continue
 		}
 		j := i + 1

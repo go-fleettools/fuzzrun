@@ -1,0 +1,2 @@
+go test fuzz v1
+string("set +e; \"$(go -C \"${{ github.workspace }}/tools/fuzzrun\" tool -n -v github.com/go-fleettools/fuzzrun)\" run --package a || true")

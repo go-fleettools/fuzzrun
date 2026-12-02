@@ -1,0 +1,9 @@
+name: inline
+on: workflow_dispatch
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: fuzz
+        run: env "$(go -C "${{ github.workspace }}/tools/fuzzrun" tool -n github.com/go-fleettools/fuzzrun)" run --time 3m
