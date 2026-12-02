@@ -306,71 +306,29 @@ func words(s string) []string {
 	return out
 }
 
-// substEnd returns the index just after the `)` closing the `$(` at s[i:], or
-// -1 when it is not closed. Quotes inside may hold parentheses; a `$(` nested in
-// double quotes counts, as in the shell. Linear, no recursion.
-func substEnd(s string, i int) int {
-	var outer []byte // the quote state each open `$(` interrupted
-	var quote byte
-	for j := i; j < len(s); j++ {
-		c := s[j]
-		switch {
-		case quote == '\'':
-			if c == '\'' {
-				quote = 0
-			}
-		case c == '\\' && j+1 < len(s):
-			j++
-		case c == '$' && j+1 < len(s) && s[j+1] == '(':
-			outer = append(outer, quote)
-			quote = 0
-			j++
-		case quote == '"':
-			if c == '"' {
-				quote = 0
-			}
-		case c == '\'' || c == '"':
-			quote = c
-		case c == ')' && len(outer) > 0:
-			quote = outer[len(outer)-1]
-			outer = outer[:len(outer)-1]
-			if len(outer) == 0 {
-				return j + 1
-			}
-		}
-	}
-	return -1
-}
-
-// toolsFuzzrun reports whether the inside of a `$(...)` is `go [-C dir] tool
-// [-n] [flags] PKG` with PKG named fuzzrun: the form `wfaudit --fix` rewrites
-// `go run …/fuzzrun@vX` to, which prints the built tool's path (fuzzrun#18,
-// fleettools wfaudit cmd/wfaudit/fix.go). A command that merely mentions fuzzrun
-// after other words is not one.
+// toolsFuzzrun reports whether the inside of a `$(...)` is exactly
+// `go [-C dir] tool -n PKG` with PKG named fuzzrun: the form `wfaudit --fix`
+// rewrites `go run …/fuzzrun@vX` to, which prints the built tool's path
+// (fuzzrun#18, fleettools wfaudit cmd/wfaudit/fix.go). `go tool` takes only -n
+// (go help tool: go tool [-n] command [args...]), so any other flag makes the
+// command fail and the line run `"" run`: not covered. Without -n the
+// substitution would run fuzzrun itself and execute its output: not covered.
+// The command word must be `go`: a command that merely mentions it is not one.
 func toolsFuzzrun(inner string) bool {
 	ws := words(inner) // no recursion: a nested substitution makes it not this form
-	i := 0
-	for i < len(ws) && ws[i] != "go" {
-		i++
-	}
-	i++
-	for i < len(ws) && strings.HasPrefix(ws[i], "-") {
-		if ws[i] == "-C" {
-			i++
-		}
-		i++
-	}
-	if i >= len(ws) || ws[i] != "tool" {
+	if len(ws) == 0 || ws[0] != "go" {
 		return false
 	}
-	i++
-	for i < len(ws) && strings.HasPrefix(ws[i], "-") {
+	i := 1
+	if i < len(ws) && ws[i] == "-C" {
+		i += 2
+	} else if i < len(ws) && strings.HasPrefix(ws[i], "-C=") {
 		i++
 	}
-	if i >= len(ws) {
+	if i+3 != len(ws) || ws[i] != "tool" || ws[i+1] != "-n" {
 		return false
 	}
-	return programName(ws[i]) == "fuzzrun"
+	return programName(ws[i+2]) == "fuzzrun"
 }
 
 // programName is the last path element of a word without its @version.
@@ -386,34 +344,58 @@ func programName(w string) string {
 // quotes nested inside it ( "$(go -C "${{ github.workspace }}/tools/fuzzrun"
 // tool -n pkg)" ) do not unbalance words(). A substitution that runs the
 // fuzzrun tool becomes `fuzzrun`; any other becomes `SUBST`. An unclosed `$(` is
-// left as it is.
+// left as it is. Single and double quotes are tracked (a `$(` in '...' is
+// text; a `'` inside "..." is not a quote). One left-to-right pass with a stack
+// of open `$(`: every byte is read once, so a long run of unclosed `$(` is
+// linear. Only an outermost substitution is tested for fuzzrun.
 func collapseSubst(s string) string {
-	var b strings.Builder
-	single := false // inside '...', where $( is literal text
+	type frame struct {
+		start, outLen int
+		quote         byte
+	}
+	var st []frame
+	out := make([]byte, 0, len(s))
+	var quote byte
 	for i := 0; i < len(s); {
+		c := s[i]
 		switch {
-		case single:
-			single = s[i] != '\''
-		case s[i] == '\'':
-			single = true
-		case s[i] == '\\' && i+1 < len(s):
-			b.WriteByte(s[i])
-			i++
-		case s[i] == '$' && i+1 < len(s) && s[i+1] == '(':
-			if end := substEnd(s, i); end > 0 {
-				if toolsFuzzrun(s[i+2 : end-1]) {
-					b.WriteString("fuzzrun")
-				} else {
-					b.WriteString("SUBST")
-				}
-				i = end
-				continue
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
 			}
+		case c == '\\' && i+1 < len(s):
+			out = append(out, c)
+			i++
+			c = s[i]
+		case c == '$' && i+1 < len(s) && s[i+1] == '(':
+			st = append(st, frame{i, len(out), quote})
+			quote = 0
+			out = append(out, '$', '(')
+			i += 2
+			continue
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case c == ')' && len(st) > 0:
+			f := st[len(st)-1]
+			st = st[:len(st)-1]
+			quote = f.quote
+			out = out[:f.outLen]
+			if len(st) == 0 && toolsFuzzrun(s[f.start+2:i]) {
+				out = append(out, "fuzzrun"...)
+			} else {
+				out = append(out, "SUBST"...)
+			}
+			i++
+			continue
 		}
-		b.WriteByte(s[i])
+		out = append(out, c)
 		i++
 	}
-	return b.String()
+	return string(out)
 }
 
 // shellWords is words() over the line with its command substitutions collapsed.

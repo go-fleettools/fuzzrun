@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fuzzrun#18 fixed the quoted-path form only. `wfaudit --fix` (go-fleettools/
@@ -28,7 +29,15 @@ func TestScanRunToolDirectiveForms(t *testing.T) {
 		{"go run, whole path", `"$(go -C ` + ws + ` tool -n github.com/go-fleettools/fuzzrun)" run --time 3m`, true, ""},
 		{"go run after a run: colon", `env "$(go -C ` + ws + ` tool -n github.com/go-fleettools/fuzzrun)" run --time 3m`, true, ""},
 		{"go run, --package kept", `"$(go -C ` + ws + ` tool -n github.com/go-fleettools/fuzzrun)" run --package a --package=b`, true, "a,b"},
-		{"go run with a go flag", `set +e; "$(go -C ` + ws + ` tool -n -v github.com/go-fleettools/fuzzrun)" run --time 3m || true`, true, ""},
+		// go tool takes only -n: `go tool -n -v PKG` exits 2, the substitution is
+		// empty and the line runs `"" run` behind `|| true`. Not covered.
+		{"go tool with a flag other than -n", `set +e; "$(go -C ` + ws + ` tool -n -v github.com/go-fleettools/fuzzrun)" run --time 3m || true`, false, ""},
+		{"go tool flag before -n", `"$(go tool -v -n fuzzrun)" run`, false, ""},
+		{"go tool without -n runs fuzzrun", `"$(go tool fuzzrun)" run`, false, ""},
+		{"command word is not go", `"$(echo go tool -n fuzzrun)" run`, false, ""},
+		{"go flag other than -C", `"$(go -v tool -n fuzzrun)" run`, false, ""},
+		{"trailing words", `"$(go tool -n fuzzrun extra)" run`, false, ""},
+		{"single-quoted substitution after a lone quote", `echo "'" '$(go tool -n fuzzrun)' run`, false, ""},
 		{"go run, continuation lines", "\"$(go -C " + ws + " tool -n \\\n  github.com/go-fleettools/fuzzrun)\" run \\\n  --time 3m", true, ""},
 		{"go install then the binary", "go -C " + ws + " install github.com/go-fleettools/fuzzrun\nfuzzrun run --time 3m", true, ""},
 		// the same job spelled by hand
@@ -74,22 +83,37 @@ func TestScanRunKeepsComputedPattern(t *testing.T) {
 	}
 }
 
-func TestSubstEnd(t *testing.T) {
-	for _, c := range []struct {
-		s    string
-		want int
-	}{
-		{`$(a)`, 4},
-		{`$(a $(b) c) d`, 11},
-		{`$(a "x)" b)`, 11},
-		{`$(a 'x)' b)`, 11},
-		{`$(a "$(b)" c)`, 13},
-		{`$(a \) b)`, 9},
-		{`$(a`, -1},
-		{`$(a "x)`, -1},
+func TestCollapseSubst(t *testing.T) {
+	for _, c := range []struct{ s, want string }{
+		{`$(a) x`, `SUBST x`},
+		{`$(a $(b) c) d`, `SUBST d`},
+		{`$(a "x)" b) d`, `SUBST d`},
+		{`$(a 'x)' b) d`, `SUBST d`},
+		{`$(a "$(b)" c) d`, `SUBST d`},
+		{`$(a \) b) d`, `SUBST d`},
+		{`$(a`, `$(a`},
+		{`$(a "x)`, `$(a "x)`},
+		{`'$(a)' x`, `'$(a)' x`},
+		{`"'" '$(go tool -n fuzzrun)' x`, `"'" '$(go tool -n fuzzrun)' x`},
+		{`"it's" $(a) x`, `"it's" SUBST x`},
+		{`$(go tool -n fuzzrun) x`, `fuzzrun x`},
 	} {
-		if got := substEnd(c.s, 0); got != c.want {
-			t.Errorf("substEnd(%q) = %d, want %d", c.s, got, c.want)
+		if got := collapseSubst(c.s); got != c.want {
+			t.Errorf("collapseSubst(%q) = %q, want %q", c.s, got, c.want)
+		}
+	}
+}
+
+// An unclosed `$(` run must cost time linear in the line: 100 KB of either
+// shape took 6 to 12 s when each one rescanned to the end (fuzzrun#26 review).
+func TestCollapseSubstUnclosedIsLinear(t *testing.T) {
+	for _, unit := range []string{"$(", `$("`} {
+		s := strings.Repeat(unit, 50000)
+		start := time.Now()
+		collapseSubst(s)
+		scanRun("run: " + s)
+		if d := time.Since(start); d > 2*time.Second {
+			t.Errorf("%q x50000: %v, want linear (well under 2s)", unit, d)
 		}
 	}
 }
@@ -160,6 +184,19 @@ func TestAuditWfauditRewrittenForms(t *testing.T) {
 				}
 			}
 			out, _, code := execute(t, "audit", "--dir", d)
+			if name == "flagged.yml" {
+				// A GAP, rightly: wfaudit v0.207.2 moved `go run -v` into
+				// `go tool -n -v`, and `go tool` takes only -n (exit 2,
+				// "flag provided but not defined: -v"). The substitution is
+				// empty, so the step runs `"" run` behind `|| true` and fuzzes
+				// nothing. The golden is wfaudit's real output; the defect is
+				// wfaudit's, fixed in fleettools, and the audit must not
+				// certify it meanwhile.
+				if code != 1 || !strings.Contains(out, "GAP ./. FuzzOne") {
+					t.Fatalf("exit %d, want the GAP for a step that runs nothing:\n%s", code, out)
+				}
+				return
+			}
 			if code != 0 || !strings.Contains(out, "audit: 1 targets, 0 without a workflow") {
 				t.Fatalf("exit %d, want 0:\n%s", code, out)
 			}
