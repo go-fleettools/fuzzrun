@@ -313,13 +313,23 @@ func words(s string) []string {
 // (go help tool: go tool [-n] command [args...]), so any other flag makes the
 // command fail and the line run `"" run`: not covered. Without -n the
 // substitution would run fuzzrun itself and execute its output: not covered.
-// The command word must be `go`: a command that merely mentions it is not one.
+// The command word must be `go`, after at most an optional `env` and leading
+// NAME=value assignments (`wfaudit --fix` writes GOFLAGS="${GOFLAGS:+$GOFLAGS }-v"
+// there, fleettools#535): a command that merely mentions it is not one.
 func toolsFuzzrun(inner string) bool {
 	ws := words(inner) // no recursion: a nested substitution makes it not this form
-	if len(ws) == 0 || ws[0] != "go" {
+	i := 0
+	if i < len(ws) && ws[i] == "env" {
+		i++
+	}
+	for i < len(ws) && isAssignment(ws[i]) {
+		i++
+	}
+	if i >= len(ws) || ws[i] != "go" {
 		return false
 	}
-	i := 1
+	ws = ws[i:]
+	i = 1
 	if i < len(ws) && ws[i] == "-C" {
 		i += 2
 	} else if i < len(ws) && strings.HasPrefix(ws[i], "-C=") {
@@ -329,6 +339,22 @@ func toolsFuzzrun(inner string) bool {
 		return false
 	}
 	return programName(ws[i+2]) == "fuzzrun"
+}
+
+// isAssignment reports whether w is a shell variable assignment NAME=value,
+// NAME being [A-Za-z_][A-Za-z0-9_]* (POSIX Shell Command Language 2.9.1).
+func isAssignment(w string) bool {
+	eq := strings.IndexByte(w, '=')
+	if eq <= 0 {
+		return false
+	}
+	for k := 0; k < eq; k++ {
+		c := w[k]
+		if c != '_' && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (k == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 // programName is the last path element of a word without its @version.

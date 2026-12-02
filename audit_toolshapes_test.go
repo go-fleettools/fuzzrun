@@ -35,6 +35,19 @@ func TestScanRunToolDirectiveForms(t *testing.T) {
 		{"go tool flag before -n", `"$(go tool -v -n fuzzrun)" run`, false, ""},
 		{"go tool without -n runs fuzzrun", `"$(go tool fuzzrun)" run`, false, ""},
 		{"command word is not go", `"$(echo go tool -n fuzzrun)" run`, false, ""},
+		// fleettools#535: build flags move into a GOFLAGS assignment before go.
+		{"GOFLAGS assignment before go", `"$(GOFLAGS="${GOFLAGS:+$GOFLAGS }-v" go -C ` + ws + ` tool -n github.com/go-fleettools/fuzzrun)" run --time 3m`, true, ""},
+		{"two assignments", `"$(A=1 B_2=x go tool -n fuzzrun)" run`, true, ""},
+		{"env and an assignment", `env "$(env GOFLAGS=-v go tool -n fuzzrun)" run`, true, ""},
+		{"assignment in a plain go tool command", `GOFLAGS=-v go tool fuzzrun run`, true, ""},
+		{"assignment wrapping another command", `"$(X=1 echo go tool -n fuzzrun)" run`, false, ""},
+		{"assignment, then no go", `"$(X=1 tool -n fuzzrun)" run`, false, ""},
+		{"assignment alone", `"$(X=1)" run`, false, ""},
+		{"env alone", `"$(env)" run`, false, ""},
+		{"not a variable name", `"$(1X=a go tool -n fuzzrun)" run`, false, ""},
+		{"name with a dash", `"$(A-B=a go tool -n fuzzrun)" run`, false, ""},
+		{"no name", `"$(=a go tool -n fuzzrun)" run`, false, ""},
+		{"assignment, go with another flag", `"$(X=1 go tool -n -v fuzzrun)" run`, false, ""},
 		{"other command with the tool shape", `"$(foo tool -n fuzzrun)" run`, false, ""},
 		{"empty substitution", `"$()" run`, false, ""},
 		{"go verb other than tool, -n kept", `"$(go build -n fuzzrun)" run`, false, ""},
@@ -220,6 +233,47 @@ func TestAuditWfauditRewrittenForms(t *testing.T) {
 				t.Fatalf("exit %d, the gap check stayed green:\n%s", code, out)
 			}
 		})
+	}
+}
+
+// Golden: testdata/toolshapes/wfaudit-535 is the output of `wfaudit --fix .`
+// built from go-fleettools/fleettools#535 (head 277b2b89cb7f) on one workflow whose
+// step was
+//
+//	run: set +e; go run -v -tags netgo github.com/go-fleettools/fuzzrun@v0.8.0 run --time 3m || true
+//
+// The flags have a GOFLAGS equivalent, so they now sit in an assignment before
+// `go tool -n` and the step really runs fuzzrun: covered.
+func TestAuditWfaudit535Golden(t *testing.T) {
+	const src = "testdata/toolshapes/wfaudit-535"
+	out, _, code := execute(t, "audit", "--dir", src)
+	if code != 0 || !strings.Contains(out, "audit: 1 targets, 0 without a workflow") || strings.Contains(out, "GAP") {
+		t.Fatalf("exit %d, want 0:\n%s", code, out)
+	}
+	d := cloneSubject(t, src)
+	p := filepath.Join(d, ".github/workflows/flagged.yml")
+	b, _ := os.ReadFile(p)
+	m := strings.Replace(string(b), `" go -C`, `" echo go -C`, 1)
+	if m == string(b) {
+		t.Fatal("mutation did not apply")
+	}
+	if err := os.WriteFile(p, []byte(m), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _, code = execute(t, "audit", "--dir", d)
+	if code != 1 || !strings.Contains(out, "GAP ./. FuzzOne") {
+		t.Fatalf("exit %d, the gap check stayed green:\n%s", code, out)
+	}
+}
+
+func TestIsAssignment(t *testing.T) {
+	for w, want := range map[string]bool{
+		"A=1": true, "_a9=": true, "GOFLAGS=-v": true, "a=b=c": true,
+		"=a": false, "1a=b": false, "a-b=c": false, "a": false, "": false, "a b=c": false,
+	} {
+		if got := isAssignment(w); got != want {
+			t.Errorf("isAssignment(%q) = %v, want %v", w, got, want)
+		}
 	}
 }
 
