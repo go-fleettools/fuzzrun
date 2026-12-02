@@ -1,0 +1,11 @@
+name: installed
+on: workflow_dispatch
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: fuzz
+        run: |
+          go -C "${{ github.workspace }}/tools/fuzzrun" install github.com/go-fleettools/fuzzrun
+          fuzzrun run --time 3m

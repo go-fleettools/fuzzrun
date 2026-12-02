@@ -91,7 +91,13 @@ under `continue-on-error: true` (a step that cannot fail cannot say that nothing
 was fuzzed). A step running `fuzzrun run` covers every target (or those of its
 `--package`); the program is any shell word whose last path element is
 `fuzzrun`, quoted or not — `fuzzrun`, `"$(go env GOPATH)/bin/fuzzrun"`,
-`go run github.com/go-fleettools/fuzzrun@vX run` — while `echo "fuzzrun run"`,
+`go run github.com/go-fleettools/fuzzrun@vX run` — and the forms
+`wfaudit --fix` (fleettools) rewrites a pinned `go run` to, with a `tool`
+directive in a `tools/fuzzrun` side module: `"$(go -C DIR tool -n
+github.com/go-fleettools/fuzzrun)" run` (with an `env` prefix after `run:`),
+`go -C DIR tool fuzzrun run`, and `go -C DIR install …/fuzzrun` followed by
+`fuzzrun run`. A `$(…)` that is not `go [-C DIR] tool [-n] …fuzzrun` is one
+opaque word. `echo "fuzzrun run"`,
 a `# … fuzzrun run` comment or `xfuzzrun run` are not calls. Otherwise only a `go test -fuzz` that go test would really run
 counts: the pattern is an unanchored regexp, a pattern matching more than one
 target of the package fuzzes none, and `-fuzz` with several packages (`./...` over

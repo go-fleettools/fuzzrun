@@ -197,7 +197,7 @@ func FuzzScanRun(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, s string) {
 		scanRun(s)
-		ws := words(s)
+		ws := shellWords(s)
 		if args, ok := fuzzrunArgs(s); ok && (len(args) >= len(ws) || strings.Join(args, "\x00") != strings.Join(ws[len(ws)-len(args):], "\x00")) {
 			t.Fatalf("%q: args %q are not a strict suffix of %q", s, args, ws)
 		}

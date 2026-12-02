@@ -306,23 +306,133 @@ func words(s string) []string {
 	return out
 }
 
+// substEnd returns the index just after the `)` closing the `$(` at s[i:], or
+// -1 when it is not closed. Quotes inside may hold parentheses; a `$(` nested in
+// double quotes counts, as in the shell. Linear, no recursion.
+func substEnd(s string, i int) int {
+	var outer []byte // the quote state each open `$(` interrupted
+	var quote byte
+	for j := i; j < len(s); j++ {
+		c := s[j]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\' && j+1 < len(s):
+			j++
+		case c == '$' && j+1 < len(s) && s[j+1] == '(':
+			outer = append(outer, quote)
+			quote = 0
+			j++
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case c == ')' && len(outer) > 0:
+			quote = outer[len(outer)-1]
+			outer = outer[:len(outer)-1]
+			if len(outer) == 0 {
+				return j + 1
+			}
+		}
+	}
+	return -1
+}
+
+// toolsFuzzrun reports whether the inside of a `$(...)` is `go [-C dir] tool
+// [-n] [flags] PKG` with PKG named fuzzrun: the form `wfaudit --fix` rewrites
+// `go run …/fuzzrun@vX` to, which prints the built tool's path (fuzzrun#18,
+// fleettools wfaudit cmd/wfaudit/fix.go). A command that merely mentions fuzzrun
+// after other words is not one.
+func toolsFuzzrun(inner string) bool {
+	ws := words(inner) // no recursion: a nested substitution makes it not this form
+	i := 0
+	for i < len(ws) && ws[i] != "go" {
+		i++
+	}
+	i++
+	for i < len(ws) && strings.HasPrefix(ws[i], "-") {
+		if ws[i] == "-C" {
+			i++
+		}
+		i++
+	}
+	if i >= len(ws) || ws[i] != "tool" {
+		return false
+	}
+	i++
+	for i < len(ws) && strings.HasPrefix(ws[i], "-") {
+		i++
+	}
+	if i >= len(ws) {
+		return false
+	}
+	return programName(ws[i]) == "fuzzrun"
+}
+
+// programName is the last path element of a word without its @version.
+func programName(w string) string {
+	base := w[strings.LastIndexByte(w, '/')+1:]
+	if at := strings.IndexByte(base, '@'); at >= 0 {
+		base = base[:at]
+	}
+	return base
+}
+
+// collapseSubst replaces each closed `$(...)` with one plain word, so that
+// quotes nested inside it ( "$(go -C "${{ github.workspace }}/tools/fuzzrun"
+// tool -n pkg)" ) do not unbalance words(). A substitution that runs the
+// fuzzrun tool becomes `fuzzrun`; any other becomes `SUBST`. An unclosed `$(` is
+// left as it is.
+func collapseSubst(s string) string {
+	var b strings.Builder
+	single := false // inside '...', where $( is literal text
+	for i := 0; i < len(s); {
+		switch {
+		case single:
+			single = s[i] != '\''
+		case s[i] == '\'':
+			single = true
+		case s[i] == '\\' && i+1 < len(s):
+			b.WriteByte(s[i])
+			i++
+		case s[i] == '$' && i+1 < len(s) && s[i+1] == '(':
+			if end := substEnd(s, i); end > 0 {
+				if toolsFuzzrun(s[i+2 : end-1]) {
+					b.WriteString("fuzzrun")
+				} else {
+					b.WriteString("SUBST")
+				}
+				i = end
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+// shellWords is words() over the line with its command substitutions collapsed.
+func shellWords(s string) []string { return words(collapseSubst(s)) }
+
 // fuzzrunArgs reports whether seg invokes `fuzzrun run`, and returns the words
 // after `run`. The program is any word whose last path element is fuzzrun,
 // optionally with an @version — `fuzzrun`, `"$(go env GOPATH)/bin/fuzzrun"`,
-// `github.com/go-fleettools/fuzzrun@v0.7.0` — read through words(), so a quoted
-// path counts like a bare one (fuzzrun#18). Flags may sit between program and
-// verb; a word starting with # ends the command.
+// `github.com/go-fleettools/fuzzrun@v0.7.0`, `go -C tools/fuzzrun tool fuzzrun`,
+// `"$(go -C DIR tool -n github.com/go-fleettools/fuzzrun)"` — read through
+// shellWords(), so a quoted path counts like a bare one (fuzzrun#18). Flags may
+// sit between program and verb; a word starting with # ends the command.
 func fuzzrunArgs(seg string) ([]string, bool) {
-	ws := words(seg)
+	ws := shellWords(seg)
 	for i, w := range ws {
 		if strings.HasPrefix(w, "#") {
 			return nil, false
 		}
-		base := w[strings.LastIndexByte(w, '/')+1:]
-		if at := strings.IndexByte(base, '@'); at >= 0 {
-			base = base[:at]
-		}
-		if base != "fuzzrun" {
+		if programName(w) != "fuzzrun" {
 			continue
 		}
 		j := i + 1
