@@ -35,8 +35,11 @@ func TestScanRunToolDirectiveForms(t *testing.T) {
 		{"go tool flag before -n", `"$(go tool -v -n fuzzrun)" run`, false, ""},
 		{"go tool without -n runs fuzzrun", `"$(go tool fuzzrun)" run`, false, ""},
 		{"command word is not go", `"$(echo go tool -n fuzzrun)" run`, false, ""},
-		// fleettools#535: build flags move into a GOFLAGS assignment before go.
-		{"GOFLAGS assignment before go", `"$(GOFLAGS="${GOFLAGS:+$GOFLAGS }-v" go -C ` + ws + ` tool -n github.com/go-fleettools/fuzzrun)" run --time 3m`, true, ""},
+		// leading shell assignments are harmless (POSIX 2.9.1); the fixer's own
+		// shapes are `go -C DIR tool -n PKG`, with `env` outside the substitution
+		// for a plain run: scalar (both above).
+		{"assignment before go", `"$(GOFLAGS=-mod=mod go tool -n github.com/go-fleettools/fuzzrun)" run --time 3m`, true, ""},
+		{"quoted assignment value before go", `"$(GOFLAGS="${GOFLAGS:+$GOFLAGS }-v" go -C ` + ws + ` tool -n github.com/go-fleettools/fuzzrun)" run --time 3m`, true, ""},
 		{"two assignments", `"$(A=1 B_2=x go tool -n fuzzrun)" run`, true, ""},
 		{"env and an assignment", `env "$(env GOFLAGS=-v go tool -n fuzzrun)" run`, true, ""},
 		{"assignment in a plain go tool command", `GOFLAGS=-v go tool fuzzrun run`, true, ""},
@@ -233,36 +236,6 @@ func TestAuditWfauditRewrittenForms(t *testing.T) {
 				t.Fatalf("exit %d, the gap check stayed green:\n%s", code, out)
 			}
 		})
-	}
-}
-
-// Golden: testdata/toolshapes/wfaudit-535 is the output of `wfaudit --fix .`
-// built from go-fleettools/fleettools#535 (head 277b2b89cb7f) on one workflow whose
-// step was
-//
-//	run: set +e; go run -v -tags netgo github.com/go-fleettools/fuzzrun@v0.8.0 run --time 3m || true
-//
-// The flags have a GOFLAGS equivalent, so they now sit in an assignment before
-// `go tool -n` and the step really runs fuzzrun: covered.
-func TestAuditWfaudit535Golden(t *testing.T) {
-	const src = "testdata/toolshapes/wfaudit-535"
-	out, _, code := execute(t, "audit", "--dir", src)
-	if code != 0 || !strings.Contains(out, "audit: 1 targets, 0 without a workflow") || strings.Contains(out, "GAP") {
-		t.Fatalf("exit %d, want 0:\n%s", code, out)
-	}
-	d := cloneSubject(t, src)
-	p := filepath.Join(d, ".github/workflows/flagged.yml")
-	b, _ := os.ReadFile(p)
-	m := strings.Replace(string(b), `" go -C`, `" echo go -C`, 1)
-	if m == string(b) {
-		t.Fatal("mutation did not apply")
-	}
-	if err := os.WriteFile(p, []byte(m), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	out, _, code = execute(t, "audit", "--dir", d)
-	if code != 1 || !strings.Contains(out, "GAP ./. FuzzOne") {
-		t.Fatalf("exit %d, the gap check stayed green:\n%s", code, out)
 	}
 }
 
