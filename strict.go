@@ -157,9 +157,6 @@ func runFindings(script string, shellBash bool) []finding {
 // lastIsFuzz: the fuzz command is the last non-blank, non-comment statement, so
 // its status is the step's even under set +e.
 func lastIsFuzz(lines []string, lastFuzz int) bool {
-	if lastFuzz < 0 {
-		return false
-	}
 	for _, l := range lines[lastFuzz+1:] {
 		if t := stripComment(l); t != "" && !strings.HasPrefix(t, "#") {
 			return false

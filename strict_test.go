@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 const strictHead = "on: push\njobs:\n  fuzz:\n    runs-on: x\n"
@@ -115,6 +117,60 @@ func FuzzToleranceFindings(f *testing.F) {
 			}
 		}
 	})
+}
+
+// The edges of the detector, asserted on both sides of each guard.
+func TestToleranceFindingsEdges(t *testing.T) {
+	for _, src := range []string{"", "   \n", "name: x\n", "jobs: [a]\n", "jobs:\n  a: 1\n", "jobs:\n  a:\n    steps: x\n", "jobs:\n  a:\n    steps:\n      - uses: x\n      - run: [a]\n"} {
+		if fs, err := toleranceFindings([]byte(src)); err != nil || len(fs) != 0 {
+			t.Errorf("%q: %v %v, want nothing", src, fs, err)
+		}
+	}
+	if _, err := toleranceFindings([]byte("a: [")); err == nil {
+		t.Error("a malformed file must be an error, not an empty answer")
+	}
+	// a sequence is not a mapping: its elements are not key/value pairs.
+	var n yaml.Node
+	if err := yaml.Unmarshal([]byte("[run, 'x || true']"), &n); err != nil {
+		t.Fatal(err)
+	}
+	if k, v := mapGet(n.Content[0], "run"); k != nil || v != nil {
+		t.Errorf("mapGet read a sequence as a mapping: %v %v", k, v)
+	}
+	if k, v := mapGet(nil, "run"); k != nil || v != nil {
+		t.Error("mapGet(nil)")
+	}
+	if coeTolerant(nil) || ifNeverRuns(nil) {
+		t.Error("an absent key is neither tolerant nor never-running")
+	}
+	for v, want := range map[string]bool{"true": true, "false": false, "${{ false }}": false, "${{ matrix.x }}": true, "": false} {
+		var n yaml.Node
+		_ = yaml.Unmarshal([]byte("k: "+v+"\n"), &n)
+		if _, got := mapGet(n.Content[0], "k"); got != nil && coeTolerant(got) != want {
+			t.Errorf("coeTolerant(%q) = %v, want %v", v, coeTolerant(got), want)
+		}
+	}
+	// set +e with nothing after the last fuzz command is strict; with a step
+	// after it, it is not.
+	if fs := runFindings("set +e\n"+fz+"\n", false); len(fs) != 0 {
+		t.Errorf("set +e then the fuzz command last: %v", fs)
+	}
+	if fs := runFindings("set +e\n"+fz+"\n# done\n", false); len(fs) != 0 {
+		t.Errorf("a trailing comment is not a statement: %v", fs)
+	}
+	if fs := runFindings("set +e\n"+fz+"\necho done\n", false); len(fs) != 1 {
+		t.Errorf("set +e then echo: %v", fs)
+	}
+}
+
+// A step that does not run fuzzrun is never rewritten, whatever else it holds:
+// `-ge 2` in a counting test is not a status test of the fuzz run.
+func TestRewriteLeavesNonFuzzStepsAlone(t *testing.T) {
+	src := "jobs:\n  fuzz:\n    steps:\n      - run: if [ \"$n\" -ge 2 ]; then echo many; fi\n      - run: go test -fuzz FuzzA -fuzztime 1m .\n"
+	got, n, err := rewriteWorkflow(src)
+	if err != nil || n != 1 || !strings.Contains(got, `-ge 2 ]; then echo many`) {
+		t.Fatalf("n=%d err=%v\n%s", n, err, got)
+	}
 }
 
 // The generator never writes what the gate refuses.
