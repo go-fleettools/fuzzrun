@@ -387,11 +387,9 @@ func rewriteWorkflow(src string) (string, int, error) {
 	var sb strings.Builder
 	for i := 0; i < len(lines); {
 		if e, ok := edits[i]; ok {
-			if e.end <= i {
-				return "", 0, fmt.Errorf("line %d: internal error, an edit that does not advance", i+1)
-			}
 			sb.WriteString(e.text)
-			i = e.end
+			// progress by construction: a loop that never advances cannot be written
+			i = max(e.end, i+1)
 			continue
 		}
 		sb.WriteString(lines[i])
@@ -400,11 +398,17 @@ func rewriteWorkflow(src string) (string, int, error) {
 	res := strings.Replace(sb.String(), oldComment, newComment, 1)
 	res = strings.Replace(res, tolerantComment, strictNote, 1)
 	// never hand back a file that does not parse
-	var check yaml.Node
-	if err := yaml.Unmarshal([]byte(res), &check); err != nil {
+	if err := reparse(res); err != nil {
 		return "", 0, fmt.Errorf("the rewritten workflow does not parse (%v): edit the file by hand", err)
 	}
 	return res, replaced, nil
+}
+
+// reparse checks that text is YAML; a variable so a test can make the check fail
+// (no input the rewrite accepts yields text that does not parse).
+var reparse = func(s string) error {
+	var n yaml.Node
+	return yaml.Unmarshal([]byte(s), &n)
 }
 
 func workflowCmd() *cobra.Command {

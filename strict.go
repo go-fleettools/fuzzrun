@@ -223,11 +223,7 @@ func firstWord(ws []string) string {
 // or "". Empty is the default (bash -e on Linux and macOS, pwsh on Windows:
 // one native command's exit status is the step's in both).
 func shellProblem(shell string) string {
-	shell = strings.TrimSpace(shell)
-	if shell == "" {
-		return ""
-	}
-	ws := words(shell)
+	ws := words(strings.TrimSpace(shell))
 	if len(ws) == 0 {
 		return ""
 	}

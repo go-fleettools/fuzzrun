@@ -111,6 +111,16 @@ func TestRewriteWorkflowErrorsAndNoOps(t *testing.T) {
 	}
 }
 
+func TestRewriteNeverReturnsUnparsableText(t *testing.T) {
+	old := reparse
+	defer func() { reparse = old }()
+	reparse = func(string) error { return os.ErrInvalid }
+	got, n, err := rewriteWorkflow("jobs:\n  a:\n    steps:\n      - run: go test -fuzz F .\n")
+	if err == nil || n != 0 || got != "" || !strings.Contains(err.Error(), "does not parse") {
+		t.Errorf("got %q n=%d err=%v", got, n, err)
+	}
+}
+
 func TestRewriteWorkflowLayoutGuardsSayWhich(t *testing.T) {
 	one := "jobs:\n  a:\n    steps: [{run: 'go test -fuzz FuzzA .'}, {run: 'go test -fuzz FuzzB .'}]\n"
 	if _, _, err := rewriteWorkflow(one); err == nil || !strings.Contains(err.Error(), "a flow-style or one-line steps list") {
