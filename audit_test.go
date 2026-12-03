@@ -335,9 +335,8 @@ func TestAuditUncertain(t *testing.T) {
 		return out, code
 	}
 	for name, run := range map[string]string{
-		"loop variable":  "          go test -fuzz \"$F\" .\n",
-		"make":           "          make fuzz\n",
-		"unknown matrix": "          go test -fuzz '${{ matrix.zz }}' .\n",
+		"loop variable": "          go test -fuzz \"$F\" .\n",
+		"make":          "          make fuzz\n",
 	} {
 		out, code := mk(run)
 		// every target uncertain: the audit decided nothing, which is exit 2,
@@ -345,6 +344,10 @@ func TestAuditUncertain(t *testing.T) {
 		if code != 2 || strings.Contains(out, "GAP ") || !strings.Contains(out, "UNCERTAIN ./. FuzzA") || !strings.Contains(out, "0 without a workflow") || !strings.Contains(out, "2 uncertain") {
 			t.Errorf("%s: exit %d\n%s", name, code, out)
 		}
+	}
+	// An expression that is not resolved is uncertain AND not strict (N2).
+	if out, code := mk("          go test -fuzz '${{ matrix.zz }}' .\n"); code != 1 || !strings.Contains(out, "NOT STRICT") || !strings.Contains(out, "may expand to shell syntax") || !strings.Contains(out, "UNCERTAIN ./. FuzzA") {
+		t.Errorf("unknown matrix: exit %d\n%s", code, out)
 	}
 	// The boundary: one target read as covered, the other uncertain, is a
 	// partial answer -- the UNCERTAIN line names what is left. The two commands

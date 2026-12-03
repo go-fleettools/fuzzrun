@@ -80,6 +80,17 @@ func TestAuditRefusesNonStrictFuzzSteps(t *testing.T) {
 		{"shell: sh {0}", "        shell: sh {0}\n", fz},
 		{"shell: pwsh", "        shell: pwsh\n", fz},
 		{"shell: bash +e", "        shell: bash +e -o pipefail {0}\n", fz},
+		{"shell: bash -e -c true {0}", "        shell: bash -e -c true {0}\n", fz},
+		{"N3 go test -n", "", "go test -n -fuzz FuzzA ."},
+		{"N3 go test -list", "", "go test -list . -fuzz FuzzA ."},
+		{"N3 go test -c", "", "go test -c -o f -fuzz FuzzA ."},
+		{"N3 go test -skip", "", "go test -skip . -fuzz FuzzA ."},
+		{"N3 go run -n", "", "go run -n github.com/go-fleettools/fuzzrun@v0.10.0 run"},
+		{"N3 GOFLAGS prefix", "", "GOFLAGS=-n go test -fuzz FuzzA ."},
+		{"N3 relative fuzzrun", "", "./fuzzrun run"},
+		{"N3 go run a repository tool", "", "go run ./tools/x fuzzrun run"},
+		{"N3 go vet", "", "go vet -fuzz=x ./..."},
+		{"N1 trap", "", "trap 'exit 0' EXIT\n" + fz},
 		{"continue-on-error: true", "        continue-on-error: true\n", fz},
 		{"continue-on-error: expression", "        continue-on-error: ${{ matrix.experimental }}\n", fz},
 		{"step if: false", "        if: false\n", fz},
@@ -118,12 +129,35 @@ func TestAuditRefusesInheritedShapes(t *testing.T) {
 		"workflow defaults shell pwsh":     "on: push\ndefaults:\n  run:\n    shell: pwsh\njobs:\n  fuzz:\n    runs-on: x\n" + step,
 		"job continue-on-error":            strictHead + "    continue-on-error: true\n" + step,
 		"job if: false":                    strictHead + "    if: false\n" + step,
+		"job if: failure()":                strictHead + "    if: failure()\n" + step,
+		"merge key in the job":             "on: push\njobs:\n  fuzz:\n    <<: {continue-on-error: true}\n    runs-on: x\n" + step,
+		"env GOFLAGS, workflow":            "on: push\nenv:\n  GOFLAGS: -n\njobs:\n  fuzz:\n    runs-on: x\n" + step,
+		"env GOFLAGS, job":                 strictHead + "    env:\n      GOFLAGS: -n\n" + step,
+		"env GOFLAGS, step":                strictHead + "    steps:\n      - env:\n          GOFLAGS: -n\n        run: " + fz + "\n",
+		"env BASH_ENV, step":               strictHead + "    steps:\n      - env:\n          BASH_ENV: x\n        run: " + fz + "\n",
+		// N2: a matrix value is pasted into the command before bash reads it.
+		"matrix value is shell":                   strictHead + "    strategy:\n      matrix:\n        t: ['FuzzA . || true']\n    steps:\n      - run: go test -run '^$' -fuzz ${{ matrix.t }} -fuzztime 1m\n",
+		"matrix include value":                    strictHead + "    strategy:\n      matrix:\n        include:\n          - t: FuzzA\n          - t: 'FuzzB . ; true'\n    steps:\n      - run: go test -fuzz ${{ matrix.t }}\n",
+		"inputs expression":                       strictHead + "    steps:\n      - run: " + fz + " --package ${{ inputs.pkg }}\n",
+		"matrix key not in matrix":                strictHead + "    strategy:\n      matrix:\n        a: [x]\n    steps:\n      - run: go test -fuzz ${{ matrix.t }}\n",
+		"N1 comment ends in a backslash, || true": strictHead + "    steps:\n      - run: |\n          go version # \\\n          " + fz + " || true\n",
+		"N1 comment ends in a backslash, trap":    strictHead + "    steps:\n      - run: |\n          go version # \\\n          trap 'exit 0' EXIT\n          " + fz + "\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if out, code := strictAudit(t, wf); code != 1 || !strings.Contains(out, "NOT STRICT") {
 				t.Fatalf("exit %d:\n%s", code, out)
 			}
 		})
+	}
+}
+
+// A matrix computed at run time (fromJSON) cannot be read: its references are
+// refused by the detector itself (the audit command stops earlier, exit 2).
+func TestFindingsRefuseComputedMatrix(t *testing.T) {
+	src := strictHead + "    strategy:\n      matrix: \"${{ fromJSON(inputs.m) }}\"\n    steps:\n      - run: go test -fuzz ${{ matrix.t }}\n"
+	fs, err := toleranceFindings([]byte(src))
+	if err != nil || len(fs) != 1 || !strings.Contains(fs[0].msg, "may expand to shell syntax") {
+		t.Fatalf("%v %v", fs, err)
 	}
 }
 
@@ -138,10 +172,10 @@ func TestAuditAcceptsStrictFuzzSteps(t *testing.T) {
 		"shell: sh":                 stepWF("        shell: sh\n", fz),
 		"shell: bash -e {0}":        stepWF("        shell: bash -e {0}\n", fz),
 		"shell: bash -eo pipefail":  stepWF("        shell: bash -eo pipefail {0}\n", fz),
-		"env and working-directory": stepWF("        working-directory: sub\n        env:\n          GOFLAGS: -v\n", fz),
-		"matrix and inputs args":    stepWF("", fz+" --jobs ${{ matrix.jobs }} --package ${{ inputs.pkg }}"),
+		"env and working-directory": stepWF("        working-directory: sub\n        env:\n          FOO: -v\n", fz),
+		"static matrix arg":         "on: push\njobs:\n  fuzz:\n    runs-on: x\n    strategy:\n      matrix:\n        jobs: [1, 2]\n    steps:\n      - run: " + fz + " --jobs ${{ matrix.jobs }}\n",
 		"go test -fuzz":             stepWF("", "go test -run '^$' -fuzz '^FuzzA$' -fuzztime 1m ./..."),
-		"go tool fuzzrun":           stepWF("", "go -C tools tool fuzzrun run --time 3m"),
+		"go tool fuzzrun":           stepWF("", "go -C tools tool github.com/go-fleettools/fuzzrun run --time 3m"),
 		"env assignment first":      stepWF("", "GOMEMLIMIT=2GiB "+fz),
 		"gotip":                     stepWF("", "gotip test -run '^$' -fuzz '^FuzzA$' -fuzztime 1m ./..."),
 		"a comment and blank lines": stepWF("", "# the nightly\n\n"+fz+"  # three minutes"),
@@ -242,12 +276,33 @@ func TestCommandAndShellProblem(t *testing.T) {
 		"go test -fuzz F . ; true":         true,
 		"go test -fuzz F . \\ ":            true,
 		"go test -fuzz F${X} .":            true,
-		"go test -fuzz ${{ matrix.f }} .":  false,
+		"go test -fuzz ${{ matrix.f }} .":  true, // an expression is never stripped (N2)
 		"go test -fuzz ${{ secrets.f }} .": true,
 		"go test -toolexec=x -fuzz F .":    true,
 		"go test --exec x -fuzz F .":       true,
-		"go test -fuzzexec -fuzz F .":      false,
+		"go test -fuzzexec -fuzz F .":      true,
 		"":                                 true,
+		// N3: commands that succeed without fuzzing
+		"go test -n -fuzz F .":                                  true,
+		"go test -list . -fuzz F .":                             true,
+		"go test -c -o f -fuzz F .":                             true,
+		"go test -skip F -fuzz F .":                             true,
+		"go test -fuzztime 1s .":                                true,
+		"go test -fuzz= .":                                      true,
+		"go test -run X -fuzz F -race -v .":                     false,
+		"go run -n github.com/go-fleettools/fuzzrun@v1 run":     true,
+		"go run ./tools/x fuzzrun run":                          true,
+		"go run github.com/go-fleettools/fuzzrun@v1.2.3 run -x": false,
+		"go vet ./...":                                          true,
+		"go build -fuzz F .":                                    true,
+		"GOFLAGS=-n go test -fuzz F .":                          true,
+		"PATH=. go test -fuzz F .":                              true,
+		"GOMEMLIMIT=2GiB go test -fuzz F .":                     false,
+		"./fuzzrun run":                                         true,
+		"tools/fuzzrun run":                                     true,
+		"fuzzrun":                                               true,
+		"trap 'exit 0' EXIT":                                    true,
+		"gotip test -fuzz F .":                                  false,
 	} {
 		if got := commandProblem(cmd) != ""; got != bad {
 			t.Errorf("commandProblem(%q) = %q, want problem=%v", cmd, commandProblem(cmd), bad)
@@ -257,16 +312,29 @@ func TestCommandAndShellProblem(t *testing.T) {
 		"": false, "  ": false, "bash": false, "sh": false, "/bin/bash": false, "bash -e {0}": false, "bash -eo pipefail {0}": false,
 		"bash --noprofile --norc -eo pipefail {0}": false, "bash {0}": true, "sh {0}": true, "bash -o pipefail {0}": true,
 		"bash --norc {0}": true, "bash -e +e {0}": true, "pwsh": true, "python {0}": true, "cmd": true, "zsh -e {0}": true,
+		"bash -e -c true {0}": true, "bash -e": true, "bash -e {0} x": true, "bash -e -o {0}": true, "bash -eu {0}": false, "bash -e -o pipefail {0}": false,
 	} {
 		if got := shellProblem(sh) != ""; got != bad {
 			t.Errorf("shellProblem(%q) = %q, want problem=%v", sh, shellProblem(sh), bad)
 		}
 	}
-	if lines, first := logicalLines("a \\\n b \\\n c\nd\\"); len(lines) != 2 || lines[0] != "a  b  c" || first[1] != 3 || lines[1] != "d\\" {
-		t.Errorf("logicalLines: %q %v", lines, first)
-	}
-	if stripComment("a # b") != "a" || stripComment("a#b") != "a#b" || stripComment("  x ") != "x" {
-		t.Error("stripComment")
+	for script, want := range map[string]string{
+		"a \\\n b \\\n c\nd":   "a b c|d",
+		"a # b":                "a",
+		"a#b":                  "a#b",
+		"  x ":                 "x",
+		"# c\nx":               "x",
+		"go version # \\\nfoo": "go version|foo", // a backslash in a comment does not continue the line (N1)
+		"a '# b'\nc":           "a '# b'|c",
+		"a \"x # y\" # z\nb":   "a \"x # y\"|b",
+	} {
+		var got []string
+		for _, c := range commandsOf(script) {
+			got = append(got, strings.Join(strings.Fields(c), " "))
+		}
+		if strings.Join(got, "|") != want {
+			t.Errorf("commandsOf(%q) = %q, want %q", script, got, want)
+		}
 	}
 	if isFuzzRun("go vet ./...") || !isFuzzRun("fuzzrun run") || !isFuzzRun("x=$(fuzzrun@v1 run)") || !isFuzzRun("go test -fuzz=F .") || isFuzzRun("go test -fuzztime 1s .") || isFuzzRun("fuzzrun audit") {
 		t.Error("isFuzzRun")
@@ -373,7 +441,7 @@ func TestRewriteKeepsIndentationKeysAndFlags(t *testing.T) {
 			strings.Repeat(" ", len(pad)+4) + "id: fz\n" +
 			strings.Repeat(" ", len(pad)+4) + "working-directory: sub\n" +
 			strings.Repeat(" ", len(pad)+4) + "env:\n" +
-			strings.Repeat(" ", len(pad)+6) + "GOFLAGS: -v\n" +
+			strings.Repeat(" ", len(pad)+6) + "FOO: -v\n" +
 			strings.Repeat(" ", len(pad)+4) + "continue-on-error: true\n" +
 			strings.Repeat(" ", len(pad)+4) + "shell: bash {0}\n" +
 			strings.Repeat(" ", len(pad)+4) + "run: fuzzrun run --time 30m --package ./x || true\n" +
@@ -386,7 +454,7 @@ func TestRewriteKeepsIndentationKeysAndFlags(t *testing.T) {
 		if err := yaml.Unmarshal([]byte(got), &doc); err != nil {
 			t.Fatalf("pad %d does not parse: %v\n%s", len(pad), err, got)
 		}
-		for _, want := range []string{"id: fz", "working-directory: sub", "GOFLAGS: -v", "name: nightly", "run --time 30m --package ./x", "run: echo after", "uses: actions/checkout@v7"} {
+		for _, want := range []string{"id: fz", "working-directory: sub", "FOO: -v", "name: nightly", "run --time 30m --package ./x", "run: echo after", "uses: actions/checkout@v7"} {
 			if !strings.Contains(got, want) {
 				t.Errorf("pad %d lost %q:\n%s", len(pad), want, got)
 			}

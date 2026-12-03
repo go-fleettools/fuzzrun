@@ -140,19 +140,33 @@ wrote until v0.8.0). Shell has unboundedly many ways to swallow a status
 fails closed. A step that runs `fuzzrun` or `go test -fuzz` is accepted only
 when ALL of these hold:
 
-1. its `run:` is **one simple command**, `go …`, `gotip …` or `fuzzrun …`
-   (leading `NAME=value` words are fine), whose arguments are words, flags,
-   quotes, `$NAME`, and `${{ matrix.* }}` / `${{ inputs.* }}`. No `|`, `||`, `&&`,
-   `;`, `&`, `!`, `$(`, backtick, redirection, `{`, `(`, `-exec`/`-toolexec`, no
-   second command or line (comments and a `\` continuation are fine). The
-   `fuzzrun … | tee log` + `PIPESTATUS` form is refused too: use `--logs`;
+1. its `run:` is **one command as bash reads it** (a `#` at a word start
+   comments to the end of the physical line, and a `\` in a comment does not
+   continue it), and that command is `go test` with only `-run -fuzz -fuzztime
+   -fuzzminimizetime -parallel -timeout -tags -race -v -count -cpu -p` and a
+   non-empty `-fuzz` (`-n -list -c -skip -o` make it succeed without fuzzing),
+   or `go run github.com/go-fleettools/fuzzrun@VERSION run …`, or `go [-C dir]
+   tool github.com/go-fleettools/fuzzrun run …`, or an installed `fuzzrun run …`
+   (a bare name, an absolute or `$VAR` path, never a path in the repository);
+   `gotip test` follows `go test`. Only `GOMEMLIMIT GOMAXPROCS CGO_ENABLED
+   GOAMD64` may precede it as `NAME=value`, and `env:` may not set `GOFLAGS PATH
+   BASH_ENV ENV GOTOOLCHAIN GOENV GOROOT` at step, job or workflow level. No `|`,
+   `||`, `&&`, `;`, `&`, `!`, `$(`, backtick, redirection, `{`, `(`, `trap`,
+   `-exec`/`-toolexec`, no second command or line (comments and a `\`
+   continuation are fine). An expression `${{ }}` is never stripped: only
+   `${{ matrix.KEY }}` of a static matrix is accepted, checked once per
+   combination with the value pasted in; `inputs.*` and `fromJSON` matrices are
+   refused. The `fuzzrun … | tee log` + `PIPESTATUS` form is refused too: use
+   `--logs`;
 2. the effective shell (step `shell:`, else the job's, else the workflow's
-   `defaults.run.shell`) is the default, `bash`, `sh`, or has `-e` and turns no
-   option off (`bash {0}` without `-e` is refused);
+   `defaults.run.shell`) is the default, `bash`, `sh`, or `bash|sh` with only
+   `-e -u -E -o pipefail --noprofile --norc` before a final `{0}` and an `-e`
+   (`bash {0}` without `-e`, and `bash -e -c true {0}`, are refused);
 3. neither the step nor its job has a `continue-on-error` other than `false`
    (an expression such as `${{ matrix.experimental }}` counts: it may be true),
-   and neither has an `if:` that never runs it; the step's own `if:` may not be
-   `failure()` or `cancelled()` either.
+   and neither has an `if:` that never runs it; the step's and the job's `if:`
+   may not be `failure()` or `cancelled()` either, and the job holds no `<<`
+   merge key.
 
 Anything else is `NOT STRICT file:line: why`, followed by the exact line to
 write (`run: go run github.com/go-fleettools/fuzzrun@… run --time 3m …`); the
@@ -195,7 +209,7 @@ prints it as `still NOT STRICT`. A job-level `continue-on-error` is reported by
 found by parsing the YAML under the top-level `jobs:` key. With no `fuzz.yml`, a
 nightly one is created (`permissions: contents: read`, no persisted credentials).
 Without `--write` it only says what would change. Exit `0` changed, `1` nothing
-to change, `2` could not.
+to change, `2` could not, or the written file is still `NOT STRICT`.
 
 ## `fuzzrun adopt`
 

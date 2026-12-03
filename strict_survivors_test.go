@@ -15,9 +15,17 @@ import (
 
 func TestCommandProblemMessages(t *testing.T) {
 	for cmd, want := range map[string]string{
-		"go test -fuzz ${{ secrets.f }} .": "an expression other than matrix.* or inputs.*",
-		"FOO=1":                            `starts with ""`,
+		"go test -fuzz ${{ secrets.f }} .": "may expand to shell syntax",
+		"FOO=1":                            "FOO= prefix",
+		"GOMEMLIMIT=1":                     "empty after",
 		"make fuzz":                        `starts with "make"`,
+		"go test -n -fuzz F .":             "only -run",
+		"go test .":                        "without -fuzz",
+		"go test -fuzz":                    "has no value",
+		"go test -fuzz= .":                 "empty value",
+		"go vet .":                         "not `go test`",
+		"fuzzrun audit":                    "not followed by run",
+		"./fuzzrun run":                    "not trusted",
 	} {
 		if got := commandProblem(cmd); !strings.Contains(got, want) {
 			t.Errorf("commandProblem(%q) = %q, want it to contain %q", cmd, got, want)

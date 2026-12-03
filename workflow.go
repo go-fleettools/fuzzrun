@@ -140,7 +140,9 @@ func notStrictStep(st *yaml.Node) bool {
 	if run == "" || !isFuzzRun(run) {
 		return false
 	}
-	if commandProblem(run) != "" || shellProblem(stepField(st, "shell")) != "" {
+	// Lenient on expressions (the audit, which knows the matrix, is the
+	// authority): a matrixed strict step must not be rewritten into an error.
+	if commandCore(okExpr.ReplaceAllString(run, "X")) != "" || shellProblem(stepField(st, "shell")) != "" {
 		return true
 	}
 	_, coe := mapGet(st, "continue-on-error")
@@ -259,7 +261,7 @@ func strictCommand(st *yaml.Node) (string, error) {
 		return "", err
 	}
 	cmd := strings.TrimSpace("go run github.com/go-fleettools/fuzzrun@" + fuzzrunVersion + " run " + strings.Join(args, " "))
-	if why := commandProblem(cmd); why != "" {
+	if why := commandCore(cmd); why != "" {
 		return "", errors.New(why)
 	}
 	return cmd, nil
@@ -447,6 +449,7 @@ Exit status: 0 changed (or would change), 1 nothing to change, 2 could not.`,
 			path := filepath.Join(dir, ".github", "workflows", "fuzz.yml")
 			b, err := os.ReadFile(path)
 			var res string
+			stillBad := false
 			switch {
 			case errors.Is(err, os.ErrNotExist):
 				res = freshWorkflow
@@ -466,6 +469,7 @@ Exit status: 0 changed (or would change), 1 nothing to change, 2 could not.`,
 				fmt.Fprintf(out, "rewrite %s: %d steps replaced by one fuzzrun step (%d targets)\n", path, n, len(ts))
 				for _, f := range mustFindings(res) {
 					fmt.Fprintf(out, "still NOT STRICT %s:%d: %s\n", path, f.line, f.msg)
+					stillBad = true
 				}
 			}
 			if !write {
@@ -479,6 +483,9 @@ Exit status: 0 changed (or would change), 1 nothing to change, 2 could not.`,
 			}
 			if err := os.WriteFile(path, []byte(res), 0o644); err != nil {
 				return &exitError{2, err}
+			}
+			if stillBad {
+				return &exitError{2, errors.New("the written workflow is still NOT STRICT: fix the lines above by hand")}
 			}
 			return nil
 		},
