@@ -177,7 +177,12 @@ when ALL of these hold:
      but `go run github.com/go-fleettools/fuzzrun@vX.Y.Z run`; `wfaudit --fix`
      (fleettools) has to stop writing the `go -C` form. DIR is a literal
      relative path: a `${{ … }}` in the `-C` argument (`go -C ${{ matrix.d }}`)
-     is NOT STRICT and credits no directory, the root included;
+     is NOT STRICT and credits no directory, the root included; so is a
+     `${{ }}` anywhere in `go` before the subcommand (a matrix value `-C` could
+     supply the flag), a matrix value that does not match
+     `[A-Za-z0-9_.][A-Za-z0-9._/]*` (no leading `-`), a matrix of more than 64
+     combinations, and an `include`/`exclude` or a list that is not written out
+     statically;
    - the `fuzzrun run` flags are a closed set, only `--long` flags: `--time
      --jobs --parallel --logs --max-load --package --dir`, `--dir` only as `.`.
      `--help`, `-h`, a bare `fuzzrun`, `./fuzzrun`, `$PWD/fuzzrun` and any
@@ -210,7 +215,11 @@ when ALL of these hold:
    or only `fetch-depth` and `persist-credentials`) or `actions/setup-go`
    (`with:` only `go-version`, `go-version-file`, `cache`), full 40-hex SHA or
    a major tag `@vN` (`repository`, `ref`, `path`, `sparse-checkout` and
-   `submodules` change the tree that is fuzzed), or another
+   `submodules` change the tree that is fuzzed); an `env:` on such a step is
+   refused (it can set `INPUT_REF` and the like), and so is a job or workflow
+   `env:` outside the four names. `actions/setup-go` caches by default: pass
+   `cache: false` to avoid it; poisoning that cache needs write access to the
+   default branch, which the audit does not defend against. Or another
    strict fuzz step: any other `run:` (it can write `GITHUB_ENV` or
    `GITHUB_PATH`: `GOFLAGS=-n` makes `go test` run nothing) or `uses:` (a
    local action, `docker://`, another action, `@main`, `@v4.1.0`) is refused.

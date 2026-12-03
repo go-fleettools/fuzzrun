@@ -143,10 +143,19 @@ func commandProblemIn(script string, combos []combination, exact bool) string {
 	if dirExpression(script) {
 		return "an expression in the -C directory: DIR must be a literal relative path, so the audit knows which directory is fuzzed"
 	}
+	if len(combos) > maxCombinations {
+		return fmt.Sprintf("the matrix has %d combinations, more than the %d the audit expands", len(combos), maxCombinations)
+	}
+	if exprBeforeSubcommand(script) {
+		return "an expression where a flag or the subcommand of go goes: it may supply -C or another subcommand"
+	}
 	for _, c := range combos {
 		s, ok := substitute(script, c)
 		if !ok {
 			return exprProblem
+		}
+		if why := matrixValueProblem(script, c); why != "" {
+			return why
 		}
 		if why := commandCore(s); why != "" {
 			return why
@@ -611,6 +620,12 @@ func toleranceFindingsIn(src []byte, tc toolChecker) ([]finding, error) {
 			for _, pst := range steps.Content[:si] {
 				pst = resolve(pst)
 				if pk, u := mapGet(pst, "uses"); pk != nil {
+					// ⛔ M2: env: on a pinned action reaches its INPUT_* variables and
+					// bypasses the with: allowlist (INPUT_REF, INPUT_REPOSITORY).
+					if ek, e := mapGet(pst, "env"); ek != nil && e != nil && !reported[ek.Line] {
+						reported[ek.Line] = true
+						out = append(out, finding{ek.Line, where + "a step before the fuzz step has an env: it can set INPUT_* and change what the action does, so it is not strict"})
+					}
 					use := ""
 					if u != nil {
 						use = strings.TrimSpace(u.Value)

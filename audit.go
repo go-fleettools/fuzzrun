@@ -126,15 +126,43 @@ func matrixCombinations(m map[string]any) (out []combination, exact bool) {
 	if len(m) == 0 {
 		return nil, true
 	}
+	// ⛔ round 7: anything this cannot read statically (an expression in place of a
+	// list, an include/exclude entry that is not a mapping of scalars) makes the
+	// matrix not exact, so a strict step over it is refused.
+	static := true
 	keys := make([]string, 0, len(m))
 	for k, v := range m {
 		if k == "include" || k == "exclude" {
+			if s, ok := v.(string); ok && s != "" {
+				static = false
+			}
+			if l, ok := v.([]any); ok {
+				for _, e := range l {
+					em, ok := e.(map[string]any)
+					if !ok {
+						static = false
+						continue
+					}
+					for _, ev := range em {
+						if _, ok := scalarStr(ev); !ok {
+							static = false
+						}
+					}
+				}
+			}
 			continue
 		}
 		if len(listValues(v)) > 0 {
 			keys = append(keys, k)
+		} else if s, ok := v.(string); ok && strings.Contains(s, "${{") {
+			static = false
 		}
 	}
+	defer func() {
+		if !static {
+			exact = false
+		}
+	}()
 	sort.Strings(keys)
 	product := []combination{{}}
 	for _, k := range keys {
@@ -259,6 +287,11 @@ func fuzzrunWorkDir(script string) string {
 		ws := strings.Fields(line)
 		for len(ws) > 0 && isAssignment(ws[0]) {
 			ws = ws[1:]
+		}
+		if len(ws) >= 2 && ws[0] == "go" && strings.Contains(line, "fuzzrun") && exprBeforeSubcommand(line) && hasWord(ws, "run", "tool") {
+			// ⛔ round 7: a matrix value may BE the flag (`go ${{ matrix.d }} sub run`
+			// with `-C`): an expression before the subcommand credits no directory.
+			return "${{ expression }}"
 		}
 		if len(ws) >= 3 && ws[0] == "go" && ws[1] == "-C" && strings.Contains(ws[2], "${{") && strings.Contains(line, "fuzzrun") {
 			// ⛔ the words were split before any substitution, so `${{ matrix.d }}` is

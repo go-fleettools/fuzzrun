@@ -197,6 +197,56 @@ func withProblem(st *yaml.Node, action string) string {
 	return ""
 }
 
+// maxCombinations bounds the matrix a strict step may expand.
+const maxCombinations = 64
+
+// matrixValueShape: a value pasted into a command is a plain identifier, a
+// number, a duration or a relative path: it never starts with `-` (a flag), and
+// holds nothing else.
+var matrixValueShape = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9._/]*$`)
+
+// matrixValueProblem judges the values this combination pastes into script, or "".
+func matrixValueProblem(script string, c combination) string {
+	for _, ref := range matrixRef.FindAllStringSubmatch(script, -1) {
+		if v, ok := c[ref[1]]; ok && !matrixValueShape.MatchString(v) {
+			return fmt.Sprintf("the matrix value %q of %s is not a plain identifier or relative path (it may supply a flag or a subcommand)", v, ref[1])
+		}
+	}
+	return ""
+}
+
+// exprBeforeSubcommand: a ${{ }} at a place of `go` where a flag or the
+// subcommand goes, before the first run, tool or test word.
+func exprBeforeSubcommand(script string) bool {
+	ws := strings.Fields(script)
+	for len(ws) > 0 && assignment.MatchString(ws[0]) {
+		ws = ws[1:]
+	}
+	if len(ws) == 0 || (ws[0] != "go" && ws[0] != "gotip") {
+		return false
+	}
+	for _, w := range ws[1:] {
+		if w == "run" || w == "tool" || w == "test" || w == "install" {
+			return false
+		}
+		if strings.Contains(w, "${{") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasWord(ws []string, names ...string) bool {
+	for _, w := range ws {
+		for _, n := range names {
+			if w == n {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // dirExpression: a -C argument that holds an expression is not a literal DIR.
 func dirExpression(script string) bool {
 	ws := strings.Fields(script)
