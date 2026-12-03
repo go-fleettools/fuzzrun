@@ -28,7 +28,7 @@ func TestWorkflowWriteStillNotStrictIsExit2(t *testing.T) {
 
 // N2: the messages and the fail-closed paths of the per-combination check.
 func TestCommandProblemInPerCombination(t *testing.T) {
-	cmd := "go test -run '^$' -fuzz ${{ matrix.t }} -fuzztime 1m ."
+	cmd := "go test -run=NoSuchTest -fuzz=${{ matrix.t }} -fuzztime=1m ."
 	ok := []combination{{"t": "FuzzA"}, {"t": "FuzzB"}}
 	if got := commandProblemIn(cmd, ok, true); got != "" {
 		t.Errorf("static clean matrix refused: %q", got)

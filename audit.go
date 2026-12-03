@@ -668,7 +668,10 @@ func auditAt(dir string, requireRoot bool) (*auditReport, error) {
 		}
 		base := filepath.ToSlash(filepath.Join(".github", "workflows", filepath.Base(f)))
 		// ⛔ the gate of fuzzrun#23: a fuzz step that cannot go red on exit 1.
-		tol, _ := toleranceFindings(b) // b was parsed as YAML just above: it cannot fail here
+		var tol []finding
+		if strictGate {
+			tol, _ = toleranceFindings(b) // b was parsed as YAML just above: it cannot fail here
+		}
 		for _, x := range tol {
 			rep.tolerant = append(rep.tolerant, fmt.Sprintf("%s:%d: %s", base, x.line, x.msg))
 		}

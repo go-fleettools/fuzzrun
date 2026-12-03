@@ -140,12 +140,12 @@ func TestAuditRegexpAndShape(t *testing.T) {
 		t.Fatalf("alternation: exit %d\n%s", code, out)
 	}
 	// fuzzrun anywhere in the script covers everything.
-	out, code = mk("go run github.com/go-fleettools/fuzzrun@v0.2.0 run --time 3m", "")
+	out, code = mk("go run github.com/go-fleettools/fuzzrun@v0.8.0 run --time 3m", "")
 	if code != 0 {
 		t.Fatalf("fuzzrun: exit %d\n%s", code, out)
 	}
 	// a blanket continue-on-error on a fuzz step is reported even when covered.
-	out, code = mk("go run github.com/go-fleettools/fuzzrun@v0.2.0 run", "        continue-on-error: true")
+	out, code = mk("go run github.com/go-fleettools/fuzzrun@v0.8.0 run", "        continue-on-error: true")
 	if code != 1 || !strings.Contains(out, "BLANKET") || !strings.Contains(out, "0 without a workflow, 1 blanket") {
 		t.Fatalf("blanket: exit %d\n%s", code, out)
 	}
@@ -208,6 +208,7 @@ func FuzzScanRun(f *testing.F) {
 
 // go-compressions/xz's real fuzz.yml names its targets through a matrix.
 func TestAuditMatrixXZ(t *testing.T) {
+	withGate(t, false) // the fixture is the real, quoted go test line: coverage only
 	out, _, code := execute(t, "audit", "--dir", "testdata/audit/xz")
 	if code != 0 || !strings.Contains(out, "audit: 3 targets, 0 without a workflow, 0 blanket continue-on-error, 0 uncertain") {
 		t.Fatalf("exit %d\n%s", code, out)
@@ -334,6 +335,7 @@ func TestAuditUncertain(t *testing.T) {
 		out, _, code := execute(t, "audit", "--dir", d)
 		return out, code
 	}
+	withGate(t, false) // coverage only: the shell forms here are refused by the gate
 	for name, run := range map[string]string{
 		"loop variable": "          go test -fuzz \"$F\" .\n",
 		"make":          "          make fuzz\n",
@@ -345,6 +347,7 @@ func TestAuditUncertain(t *testing.T) {
 			t.Errorf("%s: exit %d\n%s", name, code, out)
 		}
 	}
+	withGate(t, true)
 	// An expression that is not resolved is uncertain AND not strict (N2).
 	if out, code := mk("          go test -fuzz '${{ matrix.zz }}' .\n"); code != 1 || !strings.Contains(out, "NOT STRICT") || !strings.Contains(out, "may expand to shell syntax") || !strings.Contains(out, "UNCERTAIN ./. FuzzA") {
 		t.Errorf("unknown matrix: exit %d\n%s", code, out)

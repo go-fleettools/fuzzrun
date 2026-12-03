@@ -24,8 +24,9 @@ func TestCommandProblemMessages(t *testing.T) {
 		"go test -fuzz":                    "has no value",
 		"go test -fuzz= .":                 "empty value",
 		"go vet .":                         "not `go test`",
-		"fuzzrun audit":                    "not followed by run",
-		"./fuzzrun run":                    "not trusted",
+		"fuzzrun audit":                    `starts with "fuzzrun"`,
+		"./fuzzrun run":                    `starts with "./fuzzrun"`,
+		"go run github.com/go-fleettools/fuzzrun@v0.8.0 audit": "followed by run",
 	} {
 		if got := commandProblem(cmd); !strings.Contains(got, want) {
 			t.Errorf("commandProblem(%q) = %q, want it to contain %q", cmd, got, want)
@@ -94,8 +95,8 @@ func TestRebuildStepRefusesWhatItCannotPlace(t *testing.T) {
 }
 
 func TestStrictCommandRefusesWhatTheAllowlistRefuses(t *testing.T) {
-	st := parseStep(t, "- run: fuzzrun run -toolexec=x || true\n")
-	if _, err := strictCommand(st); err == nil || !strings.Contains(err.Error(), "-exec/-toolexec") {
+	st := parseStep(t, "- run: go tool fuzzrun run -toolexec=x\n")
+	if _, err := strictCommand(st); err == nil || !strings.Contains(err.Error(), "closed set") {
 		t.Errorf("toolexec carried into the strict command: %v", err)
 	}
 }

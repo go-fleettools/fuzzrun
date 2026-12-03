@@ -36,6 +36,11 @@ import (
 // `if: always()` stays allowed: a failed step still fails its job (GitHub
 // workflow syntax); only continue-on-error prevents that.
 
+// strictGate is a test seam: the coverage tests (matrix expansion, uncertain
+// steps) read fixtures written in the shell forms the gate refuses, and switch
+// the gate off to look at coverage alone. Nothing else assigns it.
+var strictGate = true
+
 // finding is one non-strict construct, at a line of the workflow file.
 type finding struct {
 	line int
@@ -108,58 +113,6 @@ func stepIfBad(v *yaml.Node) bool {
 	return ifNeverRuns(v) || strings.Contains(s, "failure()") || strings.Contains(s, "cancelled()")
 }
 
-// commandsOf splits a script into its commands the way bash reads it: a newline
-// outside quotes ends a command, a backslash-newline outside quotes and outside a
-// comment continues it, and a # at the start of a word (outside quotes) begins a
-// comment that runs to the end of the physical line, a trailing backslash of the
-// comment included (it does NOT continue the line: `go version # \` then a second
-// line runs the second line, fuzzrun#28 review N1). Comments are dropped.
-func commandsOf(script string) []string {
-	var cmds []string
-	var cur strings.Builder
-	var quote byte
-	flush := func() {
-		if t := strings.TrimSpace(cur.String()); t != "" {
-			cmds = append(cmds, t)
-		}
-		cur.Reset()
-	}
-	for i := 0; i < len(script); i++ {
-		c := script[i]
-		switch {
-		case quote == '\'':
-			cur.WriteByte(c)
-			if c == '\'' {
-				quote = 0
-			}
-		case quote == '"':
-			cur.WriteByte(c)
-			if c == '\\' && i+1 < len(script) {
-				i++
-				cur.WriteByte(script[i])
-			} else if c == '"' {
-				quote = 0
-			}
-		case c == '\\' && i+1 < len(script) && script[i+1] == '\n':
-			i++
-			cur.WriteByte(' ')
-		case c == '\'' || c == '"':
-			quote = c
-			cur.WriteByte(c)
-		case c == '#' && (cur.Len() == 0 || strings.HasSuffix(cur.String(), " ") || strings.HasSuffix(cur.String(), "\t")):
-			for i+1 < len(script) && script[i+1] != '\n' {
-				i++
-			}
-		case c == '\n':
-			flush()
-		default:
-			cur.WriteByte(c)
-		}
-	}
-	flush()
-	return cmds
-}
-
 // isFuzzRun: the script runs, or may run, fuzzrun or `go test -fuzz`.
 func isFuzzRun(script string) bool {
 	invs, fz, _ := scanRun(script)
@@ -199,46 +152,42 @@ func commandProblemIn(script string, combos []combination, exact bool) string {
 	return ""
 }
 
+// ⛔ ROUND 4: NO SHELL IS PARSED. Three rounds each found a new disagreement
+// between our tokeniser and bash (quotes, backslash-newline, comments). A run:
+// is STRICT only when, trimmed, it is ONE physical line of space-separated
+// tokens drawn from tokenAlphabet and it matches one of the canonical forms of
+// grammarProblem exactly. A character outside the alphabet (a quote, a
+// backslash, a #, a $, a tab, a Unicode space) is refused before any grammar,
+// so there is nothing left for a tokeniser to get wrong.
+var tokenAlphabet = regexp.MustCompile(`^[A-Za-z0-9._/@=:,+-]+$`)
+
 // commandCore judges a script that holds no expression.
 func commandCore(script string) string {
-	cmds := commandsOf(script)
-	if len(cmds) != 1 {
-		return fmt.Sprintf("the run: holds %d commands, not one: anything around the fuzz command can swallow its exit status", len(cmds))
+	s := strings.TrimSpace(script)
+	if s == "" {
+		return "the run: is empty"
 	}
-	cmd := cmds[0]
-	var quote byte
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
+	if strings.ContainsAny(s, "\n\r") {
+		return "the run: holds more than one line: anything around the fuzz command can swallow its exit status"
+	}
+	for _, r := range s {
 		switch {
-		case quote == '\'':
-			if c == '\'' {
-				quote = 0
-			}
-		case quote == '"':
-			switch {
-			case c == '"':
-				quote = 0
-			case c == '`' || (c == '$' && i+1 < len(cmd) && cmd[i+1] == '('):
-				return "a command substitution in the command"
-			case c == '\\':
-				i++
-			}
-		case c == '\'' || c == '"':
-			quote = c
-		case strings.IndexByte("|&;!`<>{}()\\", c) >= 0:
-			return fmt.Sprintf("%q is shell syntax: it can swallow the exit status", string(c))
-		case c == '$':
-			if i+1 >= len(cmd) || !(cmd[i+1] == '_' || cmd[i+1] >= 'A' && cmd[i+1] <= 'Z' || cmd[i+1] >= 'a' && cmd[i+1] <= 'z') {
-				return "a $ that is not $NAME in the command"
-			}
+		case r == ' ' || r < 0x80 && tokenAlphabet.MatchString(string(r)):
+		case strings.ContainsRune("|&;!`<>{}()", r):
+			return fmt.Sprintf("%q is shell syntax: it can swallow the exit status", string(r))
+		case r == '\\' || r == '\'' || r == '"' || r == '#' || r == '$':
+			return fmt.Sprintf("%q is not allowed in a strict command: no quote, backslash, comment or expansion (only ${{ matrix.KEY }} with a literal value)", string(r))
+		default:
+			return fmt.Sprintf("%q is outside the token alphabet [A-Za-z0-9._/@=:,+-]", string(r))
 		}
 	}
-	if quote != 0 {
-		return "an unterminated quote in the command"
+	var ws []string
+	for _, w := range strings.Split(s, " ") {
+		if w != "" {
+			ws = append(ws, w)
+		}
 	}
-	ws := words(cmd)
-	// leading NAME=value words are the command's environment: they cannot
-	// change its exit status (a substitution in one was refused above).
+	// leading NAME=value words are the command's environment (allowlist only).
 	for len(ws) > 0 && assignment.MatchString(ws[0]) {
 		name, _, _ := strings.Cut(ws[0], "=")
 		if !allowedAssign[name] {
@@ -258,7 +207,7 @@ var allowedAssign = map[string]bool{"GOMEMLIMIT": true, "GOMAXPROCS": true, "CGO
 var (
 	goTestValueOK = map[string]bool{"run": true, "fuzz": true, "fuzztime": true, "fuzzminimizetime": true, "parallel": true, "timeout": true, "tags": true, "count": true, "cpu": true, "p": true}
 	goTestBoolOK  = map[string]bool{"race": true, "v": true}
-	fuzzrunPkg    = regexp.MustCompile(`^github\.com/go-fleettools/fuzzrun(/[A-Za-z0-9_./-]+)?@[A-Za-z0-9._-]+$`)
+	fuzzrunPkg    = regexp.MustCompile(`^github\.com/go-fleettools/fuzzrun(?:/cmd/fuzzrun)?@(v[0-9]+\.[0-9]+\.[0-9]+)$`)
 )
 
 // grammarProblem: the command is `go test` with allowed flags and a -fuzz, `go
@@ -269,36 +218,95 @@ func grammarProblem(ws []string) string {
 	if len(ws) == 0 {
 		return `the command is empty after its NAME=value words`
 	}
-	switch {
-	case ws[0] == "go" || ws[0] == "gotip":
-		g := ws[1:]
-		if len(g) > 2 && g[0] == "-C" { // go -C dir ...: the directory changes nothing about what runs
-			g = g[2:]
-		}
-		switch {
-		case len(g) > 0 && g[0] == "test":
-			if why := goTestProblem(g[1:]); why != "" {
-				return why
-			}
-		case ws[0] == "go" && len(g) > 2 && g[0] == "run" && fuzzrunPkg.MatchString(g[1]) && g[2] == "run":
-		case ws[0] == "go" && len(g) > 2 && g[0] == "tool" && g[1] == "github.com/go-fleettools/fuzzrun" && g[2] == "run":
-			// pinned by the module's go.mod and go.sum; a short name such as
-			// `fuzzrun` resolves to whatever tool the repository declares.
-		default:
-			return "the go command is not `go test`, `go run github.com/go-fleettools/fuzzrun@VERSION run` or `go tool github.com/go-fleettools/fuzzrun run`"
-		}
-	case programName(ws[0]) == "fuzzrun" && (ws[0] == "fuzzrun" || strings.HasPrefix(ws[0], "/") || strings.HasPrefix(ws[0], "$")):
-		if len(ws) < 2 || ws[1] != "run" {
-			return "fuzzrun is not followed by run"
-		}
-	default:
-		return fmt.Sprintf("the command starts with %q, not go or fuzzrun (a path in the repository is not trusted)", ws[0])
+	if ws[0] != "go" && ws[0] != "gotip" {
+		return fmt.Sprintf("the command starts with %q: only `go test`, `go run github.com/go-fleettools/fuzzrun@vX.Y.Z run`, `go tool fuzzrun run` and `go -C DIR tool fuzzrun run` are strict", ws[0])
 	}
-	for _, w := range ws {
-		name := strings.TrimLeft(w, "-")
-		name, _, _ = strings.Cut(name, "=")
-		if w != name && (name == "exec" || name == "toolexec") {
-			return "a -exec/-toolexec program wraps the fuzz run"
+	g := ws[1:]
+	if len(g) > 0 && g[0] == "-C" { // go -C dir ...: a relative directory inside the repository
+		if len(g) < 2 {
+			return "go -C has no directory"
+		}
+		if why := relDirProblem(g[1]); why != "" {
+			return "go -C " + g[1] + ": " + why
+		}
+		g = g[2:]
+	}
+	switch {
+	case len(g) > 0 && g[0] == "test":
+		return goTestProblem(g[1:])
+	case ws[0] == "go" && len(g) > 2 && g[0] == "run":
+		m := fuzzrunPkg.FindStringSubmatch(g[1])
+		if m == nil || g[2] != "run" {
+			return "go run is strict only for github.com/go-fleettools/fuzzrun[/cmd/fuzzrun]@vX.Y.Z followed by run"
+		}
+		if versionBelow(m[1], minFuzzrunVersion) {
+			return fmt.Sprintf("fuzzrun %s is older than %s, which did not exit 1 on a crash", m[1], minFuzzrunVersion)
+		}
+		return fuzzrunFlagsProblem(g[3:])
+	case ws[0] == "go" && len(g) > 2 && g[0] == "tool" && (g[1] == "fuzzrun" || g[1] == "github.com/go-fleettools/fuzzrun") && g[2] == "run":
+		// the version is pinned by the module's go.mod and go.sum.
+		return fuzzrunFlagsProblem(g[3:])
+	}
+	return "the go command is not `go test`, `go run github.com/go-fleettools/fuzzrun@vX.Y.Z run`, `go tool fuzzrun run` or `go -C DIR tool fuzzrun run`"
+}
+
+// minFuzzrunVersion: the first fuzzrun that exits 1 for a crash (see above).
+const minFuzzrunVersion = "v0.7.0"
+
+// versionBelow compares two vX.Y.Z strings; the first is already matched by
+// fuzzrunPkg, so a parse failure of either reads as below (refused).
+func versionBelow(v, floor string) bool {
+	var a, b [3]int
+	if _, err := fmt.Sscanf(v, "v%d.%d.%d", &a[0], &a[1], &a[2]); err != nil {
+		return true
+	}
+	if _, err := fmt.Sscanf(floor, "v%d.%d.%d", &b[0], &b[1], &b[2]); err != nil {
+		return true
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
+
+// relDirProblem: a directory that stays inside the repository.
+func relDirProblem(d string) string {
+	if d == "" || strings.HasPrefix(d, "/") || strings.HasPrefix(d, "-") {
+		return "must be a relative path inside the repository"
+	}
+	for _, seg := range strings.Split(d, "/") {
+		if seg == ".." {
+			return "must not leave the repository (..)"
+		}
+	}
+	return ""
+}
+
+// fuzzrunFlagsOK: the closed set of `fuzzrun run` flags. --help, -h and any
+// other word are refused; --dir only as the module root ("."), because the
+// coverage audit counts the repository's targets as fuzzed.
+var fuzzrunFlagsOK = map[string]bool{"time": true, "jobs": true, "parallel": true, "logs": true, "max-load": true, "package": true, "dir": true}
+
+func fuzzrunFlagsProblem(args []string) string {
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		if !strings.HasPrefix(w, "--") {
+			return fmt.Sprintf("fuzzrun run takes only --flags from a closed set, not %q", w)
+		}
+		name, val, hasVal := strings.Cut(strings.TrimPrefix(w, "--"), "=")
+		if !fuzzrunFlagsOK[name] {
+			return fmt.Sprintf("fuzzrun run %s: only --time --jobs --parallel --logs --max-load --package --dir are allowed", w)
+		}
+		if !hasVal {
+			if i++; i >= len(args) || strings.HasPrefix(args[i], "-") {
+				return fmt.Sprintf("fuzzrun run --%s has no value", name)
+			}
+			val = args[i]
+		}
+		if name == "dir" && val != "." && val != "./" {
+			return "fuzzrun run --dir must be the module root (.): another directory is fuzzed while the audit counts this repository's targets as covered"
 		}
 	}
 	return ""
@@ -320,6 +328,9 @@ func goTestProblem(args []string) string {
 					return fmt.Sprintf("go test -%s has no value", name)
 				}
 				val = args[i]
+			}
+			if strings.HasPrefix(val, "-") {
+				return fmt.Sprintf("go test -%s has the value %q, which reads as a flag", name, val)
 			}
 			if name == "fuzz" {
 				if val == "" {
@@ -352,7 +363,7 @@ func shellProblem(shell string) string {
 	if len(ws) == 0 {
 		return ""
 	}
-	prog := programName(ws[0])
+	prog := ws[0] // the bare word: ./ci/bash is a program of the repository
 	if prog != "bash" && prog != "sh" {
 		return fmt.Sprintf("shell %q: only the default, bash and sh keep a failing command's status", shell)
 	}
@@ -409,40 +420,90 @@ func jobCombinations(job *yaml.Node) ([]combination, bool) {
 	return matrixCombinations(raw)
 }
 
-var hostileEnvNames = []string{"GOFLAGS", "PATH", "BASH_ENV", "ENV", "GOTOOLCHAIN", "GOENV", "GOROOT"}
-
-// hostileEnv names the first env: variable of n that can redirect or neuter
-// the fuzz command (GOFLAGS=-n makes go test run nothing), or "".
+// hostileEnv names the first env: variable of n that is not on the allowlist
+// (the same one as the NAME=value prefix): GOFLAGS=-n makes go test run
+// nothing, GOPROXY decides which code `go run @v` fetches, and a lower-case
+// goflags is GOFLAGS on Windows. Or "".
 func hostileEnv(n *yaml.Node) string {
 	_, env := mapGet(n, "env")
 	if env == nil || env.Kind != yaml.MappingNode {
 		return ""
 	}
 	for i := 0; i+1 < len(env.Content); i += 2 {
-		for _, h := range hostileEnvNames {
-			if env.Content[i].Value == h {
-				return h
-			}
+		if !allowedAssign[env.Content[i].Value] {
+			return env.Content[i].Value
 		}
 	}
 	return ""
 }
 
-// mergeKey returns a << key anywhere under n, or nil.
-func mergeKey(n *yaml.Node) *yaml.Node {
-	if n.Kind == yaml.MappingNode {
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			if n.Content[i].Value == "<<" {
-				return n.Content[i]
+// yamlTrick returns an anchor, an alias or a << merge key anywhere under n,
+// following aliases within a budget, or nil. The audit reads a step's run: with
+// mapGet, which follows none of the three the way GitHub's parser may, so a job
+// that uses one is judged by nobody (fuzzrun#28 round 3 R3).
+func yamlTrick(n *yaml.Node) *yaml.Node {
+	budget := 20000
+	var walk func(n *yaml.Node) *yaml.Node
+	walk = func(n *yaml.Node) *yaml.Node {
+		if budget--; budget < 0 {
+			return n
+		}
+		if n.Anchor != "" || n.Kind == yaml.AliasNode {
+			return n
+		}
+		if n.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				if n.Content[i].Value == "<<" {
+					return n.Content[i]
+				}
 			}
 		}
-	}
-	for _, c := range n.Content {
-		if k := mergeKey(c); k != nil {
-			return k
+		for _, c := range n.Content {
+			if k := walk(c); k != nil {
+				return k
+			}
 		}
+		return nil
 	}
-	return nil
+	return walk(n)
+}
+
+// mentionsFuzz: some scalar under n, aliases followed within a budget, names
+// fuzz. It decides whether a job that uses a YAML trick is a fuzz job.
+func mentionsFuzz(n *yaml.Node) bool {
+	budget := 20000
+	var walk func(n *yaml.Node) bool
+	walk = func(n *yaml.Node) bool {
+		if budget--; budget < 0 {
+			return true
+		}
+		if n.Kind == yaml.AliasNode {
+			return n.Alias == nil || walk(n.Alias)
+		}
+		if strings.Contains(strings.ToLower(n.Value), "fuzz") {
+			return true
+		}
+		for _, c := range n.Content {
+			if walk(c) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(n)
+}
+
+// ifNotStrict: an if: other than absent, always(), success() or !cancelled().
+// A condition the audit cannot evaluate may never run the step.
+func ifNotStrict(v *yaml.Node) bool {
+	if v == nil {
+		return false
+	}
+	switch exprText(v) {
+	case "always()", "success()", "!cancelled()":
+		return false
+	}
+	return true
 }
 
 func defaultShell(n *yaml.Node) string {
@@ -475,6 +536,10 @@ func toleranceFindings(src []byte) ([]finding, error) {
 		jname := jobs.Content[ji].Value
 		_, steps := mapGet(job, "steps")
 		if steps == nil || steps.Kind != yaml.SequenceNode {
+			// steps may arrive through a merge key: a trick in a fuzz job is refused
+			if k := yamlTrick(job); k != nil && mentionsFuzz(job) {
+				out = append(out, finding{k.Line, "job " + jname + ": an anchor, alias or << merge key in a job that fuzzes: the audit does not follow it"})
+			}
 			continue
 		}
 		jobShell := defaultShell(job)
@@ -493,7 +558,7 @@ func toleranceFindings(src []byte) ([]finding, error) {
 			where := "job " + jname + ": "
 			for _, scope := range []*yaml.Node{top, job, st} {
 				if name := hostileEnv(scope); name != "" {
-					out = append(out, finding{rk.Line, where + "env " + name + " changes what the fuzz command does"})
+					out = append(out, finding{rk.Line, where + "env " + name + " is not on the allowlist (GOMEMLIMIT GOMAXPROCS CGO_ENABLED GOAMD64): it can change what the fuzz command does"})
 				}
 			}
 			if why := commandProblemIn(run.Value, combos, exact); why != "" {
@@ -509,20 +574,20 @@ func toleranceFindings(src []byte) ([]finding, error) {
 			if k, v := mapGet(st, "continue-on-error"); coeTolerant(v) {
 				out = append(out, finding{k.Line, where + "continue-on-error on the fuzz step: it cannot fail the job"})
 			}
-			if k, v := mapGet(st, "if"); stepIfBad(v) {
-				out = append(out, finding{k.Line, where + "the fuzz step's if: never runs it, or runs it only after another step failed"})
+			if k, v := mapGet(st, "if"); ifNotStrict(v) {
+				out = append(out, finding{k.Line, where + "the fuzz step's if: must be absent, always(), success() or !cancelled(): any other condition may never run it"})
 			}
 		}
 		if jobFuzz {
 			if k, v := mapGet(job, "continue-on-error"); coeTolerant(v) {
 				out = append(out, finding{k.Line, "job " + jname + ": continue-on-error on a job that fuzzes: no step of it can fail it"})
 			}
-			if k, v := mapGet(job, "if"); stepIfBad(v) {
-				out = append(out, finding{k.Line, "job " + jname + ": the job's if: never runs it, or runs it only after another job failed"})
+			if k, v := mapGet(job, "if"); ifNotStrict(v) {
+				out = append(out, finding{k.Line, "job " + jname + ": the job's if: must be absent, always(), success() or !cancelled(): any other condition may never run it"})
 			}
-			if k := mergeKey(job); k != nil {
-				out = append(out, finding{k.Line, "job " + jname + ": a << merge key in a job that fuzzes: the audit does not follow it"})
-			}
+		}
+		if k := yamlTrick(job); k != nil && (jobFuzz || mentionsFuzz(job)) {
+			out = append(out, finding{k.Line, "job " + jname + ": an anchor, alias or << merge key in a job that fuzzes: the audit does not follow it"})
 		}
 	}
 	return out, nil

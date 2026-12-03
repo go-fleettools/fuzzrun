@@ -140,39 +140,54 @@ wrote until v0.8.0). Shell has unboundedly many ways to swallow a status
 fails closed. A step that runs `fuzzrun` or `go test -fuzz` is accepted only
 when ALL of these hold:
 
-1. its `run:` is **one command as bash reads it** (a `#` at a word start
-   comments to the end of the physical line, and a `\` in a comment does not
-   continue it), and that command is `go test` with only `-run -fuzz -fuzztime
-   -fuzzminimizetime -parallel -timeout -tags -race -v -count -cpu -p` and a
-   non-empty `-fuzz` (`-n -list -c -skip -o` make it succeed without fuzzing),
-   or `go run github.com/go-fleettools/fuzzrun@VERSION run …`, or `go [-C dir]
-   tool github.com/go-fleettools/fuzzrun run …`, or an installed `fuzzrun run …`
-   (a bare name, an absolute or `$VAR` path, never a path in the repository);
-   `gotip test` follows `go test`. Only `GOMEMLIMIT GOMAXPROCS CGO_ENABLED
-   GOAMD64` may precede it as `NAME=value`, and `env:` may not set `GOFLAGS PATH
-   BASH_ENV ENV GOTOOLCHAIN GOENV GOROOT` at step, job or workflow level. No `|`,
-   `||`, `&&`, `;`, `&`, `!`, `$(`, backtick, redirection, `{`, `(`, `trap`,
-   `-exec`/`-toolexec`, no second command or line (comments and a `\`
-   continuation are fine). An expression `${{ }}` is never stripped: only
-   `${{ matrix.KEY }}` of a static matrix is accepted, checked once per
-   combination with the value pasted in; `inputs.*` and `fromJSON` matrices are
-   refused. The `fuzzrun … | tee log` + `PIPESTATUS` form is refused too: use
-   `--logs`;
+1. its `run:` is **one of a closed list of forms, matched exactly after
+   trimming** (fuzzrun#28 round 4: the gate no longer parses shell; whatever
+   is not on the list is NOT STRICT). One physical line; no backslash, no
+   quote of any kind, no `#`; no `$` except a whole token `${{ matrix.KEY }}`
+   of a static matrix whose values are literal (checked once per combination
+   with the value pasted in; `inputs.*` and `fromJSON` matrices are refused);
+   every token from `[A-Za-z0-9._/@=:,+-]`. The forms:
+   - `go test` with only `-run -fuzz -fuzztime -fuzzminimizetime -parallel
+     -timeout -tags -race -v -count -cpu -p`, written `-flag=value` or `-flag
+     value` (a value never starts with `-`), a non-empty `-fuzz`, and a
+     package (`-n -list -c -skip -o -exec -toolexec` are refused); `gotip
+     test` follows `go test`;
+   - `go run github.com/go-fleettools/fuzzrun@vX.Y.Z run …` (or
+     `…/fuzzrun/cmd/fuzzrun@vX.Y.Z`), at v0.7.0 or later;
+   - `go tool fuzzrun run …` or `go tool github.com/go-fleettools/fuzzrun run …`;
+   - `go -C DIR tool fuzzrun run …`, DIR relative and without `..`: **this is
+     the form `wfaudit --fix` must write**. The `"$(go -C DIR tool -n
+     fuzzrun)" run` form is NOT STRICT (a `$(`, a quote and a `)` are outside
+     the alphabet); wfaudit (fleettools) writes it today and has to change to
+     the `go -C` form;
+   - the `fuzzrun run` flags are a closed set, only `--long` flags: `--time
+     --jobs --parallel --logs --max-load --package --dir`, `--dir` only as `.`.
+     `--help`, `-h`, a bare `fuzzrun`, `./fuzzrun`, `$PWD/fuzzrun` and any
+     other path are refused;
+   - an optional leading `NAME=value` with NAME in `GOMEMLIMIT GOMAXPROCS
+     CGO_ENABLED GOAMD64` and nothing else; `env:` (step, job or workflow)
+     may set those names only.
+   Consequence: an anchored pattern (`-fuzz '^FuzzA$'`), quotes and `$VAR`
+   cannot be written, so a `go test` step that needs them is NOT STRICT: use
+   `fuzzrun run`;
 2. the effective shell (step `shell:`, else the job's, else the workflow's
    `defaults.run.shell`) is the default, `bash`, `sh`, or `bash|sh` with only
-   `-e -u -E -o pipefail --noprofile --norc` before a final `{0}` and an `-e`
-   (`bash {0}` without `-e`, and `bash -e -c true {0}`, are refused);
+   `-e -u -E -o pipefail --noprofile --norc` before a final `{0}` and an `-e`,
+   the program a bare name, never a path (`bash {0}` without `-e`, `bash -e -c
+   true {0}` and `./ci/bash -e {0}` are refused);
 3. neither the step nor its job has a `continue-on-error` other than `false`
    (an expression such as `${{ matrix.experimental }}` counts: it may be true),
-   and neither has an `if:` that never runs it; the step's and the job's `if:`
-   may not be `failure()` or `cancelled()` either, and the job holds no `<<`
-   merge key.
+   and neither has an `if:` other than absent, `always()`, `success()` or
+   `!cancelled()` (also as `${{ … }}`);
+4. the job and its steps use no YAML anchor, alias or `<<` merge key where
+   the job fuzzes: the audit does not follow them.
 
 Anything else is `NOT STRICT file:line: why`, followed by the exact line to
 write (`run: go run github.com/go-fleettools/fuzzrun@… run --time 3m …`); the
 summary counts `N not strict` and the exit is `1`. `if: always()` on the fuzz
-step is **not** refused: a failed step still fails its job (only
-`continue-on-error` prevents that); on the upload steps it is what you want.
+step is **not** refused (nor `success()` or `!cancelled()`): a failed step
+still fails its job (only `continue-on-error` prevents that); on the upload
+steps it is what you want. Any other `if:` is refused.
 The classifier is `toleranceFindings` (`strict.go`), fuzzed with committed
 corpora (`FuzzToleranceFindings`, `FuzzCommandAllowlist`, `FuzzRewriteWorkflow`).
 `fuzzrun scan` uses it too.
