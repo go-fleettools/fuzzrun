@@ -66,7 +66,12 @@ func TestToolModuleProblem(t *testing.T) {
 	}{
 		{"good, root", map[string]string{"go.mod": goodMod}, ".", "fuzzrun", ""},
 		{"good, full name", map[string]string{"go.mod": goodMod}, ".", "github.com/go-fleettools/fuzzrun", ""},
-		{"good, cmd path", map[string]string{"go.mod": strings.Replace(goodMod, "tool github.com/go-fleettools/fuzzrun\n", "tool github.com/go-fleettools/fuzzrun/cmd/fuzzrun\n", 1)}, ".", "fuzzrun", ""},
+		// M2: the module has no cmd/fuzzrun package, so a prefix module could supply it
+		{"cmd path is refused", map[string]string{"go.mod": strings.Replace(goodMod, "tool github.com/go-fleettools/fuzzrun\n", "tool github.com/go-fleettools/fuzzrun/cmd/fuzzrun\n", 1)}, ".", "fuzzrun", "not github.com/go-fleettools/fuzzrun"},
+		// M1: a replace of a DEPENDENCY, an exclude
+		{"replace of a dependency", map[string]string{"go.mod": goodMod + "\nrequire github.com/spf13/cobra v1.10.2\n\nreplace github.com/spf13/cobra => ./cobra\n"}, ".", "fuzzrun", "replaces github.com/spf13/cobra"},
+		{"replace of x/sys by a module", map[string]string{"go.mod": goodMod + "\nreplace golang.org/x/sys => example.com/sys v1.0.0\n"}, ".", "fuzzrun", "replaces golang.org/x/sys"},
+		{"exclude", map[string]string{"go.mod": goodMod + "\nexclude github.com/spf13/cobra v1.9.0\n"}, ".", "fuzzrun", "excludes"},
 		{"good, -C DIR", map[string]string{"go.mod": "module r\n", "tools/go.mod": goodMod}, "tools", "fuzzrun", ""},
 		{"good, DIR below the module", map[string]string{"go.mod": goodMod, "sub/x.go": "package sub\n"}, "sub", "fuzzrun", ""},
 		{"local program named fuzzrun", map[string]string{"go.mod": "module m\n\ngo 1.27\n\ntool m/internal/fuzzrun\n"}, ".", "fuzzrun", "m/internal/fuzzrun"},
@@ -150,7 +155,7 @@ func TestAuditG1MatrixDirIsJudged(t *testing.T) {
 		".github/workflows/fuzz.yml": wf,
 		"go.mod":                     "module r\n",
 	})
-	if code != 1 || !strings.Contains(out, "NOT STRICT") || !strings.Contains(out, "b/fuzzrun") {
+	if code != 1 || !strings.Contains(out, "NOT STRICT") || !strings.Contains(out, "-C directory") {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 }
@@ -450,5 +455,67 @@ func TestCarriedArgsRefusals(t *testing.T) {
 	}
 	if _, err := carriedArgs("go run github.com/go-fleettools/fuzzrun@v0.5.0 run --package \"./x y\""); err == nil || !strings.Contains(err.Error(), "cannot carry") || strings.Contains(err.Error(), "command substitution") {
 		t.Errorf("quote: %v", err)
+	}
+}
+
+// M3: a -C directory that holds an expression is not a literal DIR: the audit
+// does not know which directory is fuzzed, so the root is never credited.
+func TestRound6MatrixDirIsNotTheRoot(t *testing.T) {
+	for _, dir := range []string{"${{ matrix.d }}", "${{matrix.d}}"} {
+		wf := strictHead + "    strategy:\n      matrix:\n        d: [sub]\n    steps:\n      - run: go -C " + dir + " run github.com/go-fleettools/fuzzrun@v0.10.0 run --time 3m\n"
+		out, code := auditFiles(t, map[string]string{"go.mod": "module m\n", "sub/go.mod": "module s\n", ".github/workflows/fuzz.yml": wf})
+		if code != 1 || !strings.Contains(out, "GAP ./. FuzzA") || !strings.Contains(out, "NOT STRICT") {
+			t.Errorf("%s: exit %d:\n%s", dir, code, out)
+		}
+	}
+	for in, want := range map[string]string{
+		"go -C ${{ matrix.d }} run github.com/x/fuzzrun@v1 run": "${{ expression }}",
+		"go -C a${{matrix.d}} tool fuzzrun run":                 "${{ expression }}",
+	} {
+		if got := fuzzrunWorkDir(in); got != want {
+			t.Errorf("%q: %q", in, got)
+		}
+	}
+	if !dirExpression("go -C ${{ matrix.d }} test") || dirExpression("go test -fuzz=${{ matrix.f }} .") || dirExpression("go -C sub test") || dirExpression("go -C") {
+		t.Error("dirExpression")
+	}
+}
+
+// M4: a pinned checkout or setup-go may carry only the with: keys that cannot
+// move the tree or the toolchain.
+func TestRound6CheckoutWith(t *testing.T) {
+	pre := func(step string) string {
+		return strictHead + "    steps:\n" + step + "      - run: " + fz + "\n"
+	}
+	for name, step := range map[string]string{
+		"repository":            "      - uses: actions/checkout@v4\n        with:\n          repository: other/repo\n",
+		"ref":                   "      - uses: actions/checkout@v4\n        with:\n          ref: some-branch\n",
+		"path":                  "      - uses: actions/checkout@v4\n        with:\n          path: elsewhere\n",
+		"sparse-checkout":       "      - uses: actions/checkout@v4\n        with:\n          sparse-checkout: x\n",
+		"submodules":            "      - uses: actions/checkout@v4\n        with:\n          submodules: true\n",
+		"with not a mapping":    "      - uses: actions/checkout@v4\n        with: ${{ fromJSON(inputs.w) }}\n",
+		"setup-go token":        "      - uses: actions/setup-go@v5\n        with:\n          go-version: stable\n          token: x\n",
+		"setup-go check-latest": "      - uses: actions/setup-go@v5\n        with:\n          check-latest: true\n",
+	} {
+		fs, _ := toleranceFindings([]byte(pre(step)))
+		if len(fs) != 1 {
+			t.Errorf("%s: want one finding, got %v", name, fs)
+		}
+	}
+	for name, step := range map[string]string{
+		"no with":               "      - uses: actions/checkout@v4\n",
+		"fetch-depth":           "      - uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n          persist-credentials: false\n",
+		"setup-go keys":         "      - uses: actions/setup-go@v5\n        with:\n          go-version: stable\n          cache: false\n",
+		"setup-go version file": "      - uses: actions/setup-go@v5\n        with:\n          go-version-file: go.mod\n",
+		"empty with":            "      - uses: actions/checkout@v4\n        with: {}\n",
+	} {
+		if fs, _ := toleranceFindings([]byte(pre(step))); len(fs) != 0 {
+			t.Errorf("%s: %v", name, fs)
+		}
+	}
+	// the message names the key
+	fs, _ := toleranceFindings([]byte(pre("      - uses: actions/checkout@v4\n        with:\n          repository: o/r\n")))
+	if len(fs) != 1 || !strings.Contains(fs[0].msg, "with: repository") {
+		t.Errorf("%v", fs)
 	}
 }

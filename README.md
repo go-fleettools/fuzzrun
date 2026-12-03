@@ -96,7 +96,8 @@ was fuzzed). A step running `fuzzrun run` covers every target (or those of its
 directive in a `tools/fuzzrun` side module: `"$(go -C DIR tool -n
 github.com/go-fleettools/fuzzrun)" run` (with an `env` prefix after `run:`),
 `go -C DIR tool fuzzrun run`, and `go -C DIR install …/fuzzrun` followed by
-`fuzzrun run`. A `$(…)` that is not exactly `go [-C DIR] tool -n …fuzzrun` is one
+`fuzzrun run`. These are read for the NOTE and GAP report, but they cover DIR
+only, never the root, and the strict list below accepts few of them. A `$(…)` that is not exactly `go [-C DIR] tool -n …fuzzrun` is one
 opaque word (`go tool` takes only `-n`: with another flag it fails and the step
 runs nothing, so that is a GAP). `echo "fuzzrun run"`,
 a `# … fuzzrun run` comment or `xfuzzrun run` are not calls. Otherwise only a `go test -fuzz` that go test would really run
@@ -159,11 +160,12 @@ when ALL of these hold:
      when the audit has read the go.mod that applies** (the repository's, or
      DIR's for `-C`; the scan, which sees one file, cannot, so it counts these
      NOT STRICT): `go tool` runs whatever that go.mod names `fuzzrun`. The
-     `tool` directive must be `github.com/go-fleettools/fuzzrun` (the main
-     package is at the module root; `…/cmd/fuzzrun` is accepted too), it must
+     `tool` directive must be EXACTLY `github.com/go-fleettools/fuzzrun` (not
+     `…/cmd/fuzzrun`, which a prefix module could supply), it must
      be the ONLY tool whose last element is `fuzzrun`, `require` must name a
      released `vX.Y.Z` of the module at v0.7.0 or later (no pseudo-version),
-     there must be no `replace` of the module or of a path below it, no
+     there must be NO `replace` and no `exclude` at all (`go tool` links the
+     whole build list, so a replaced dependency changes the program), no
      `vendor` directory, and no `go.work` at or above the directory (any,
      whether or not it `use`s the module: refused, which is stricter than
      needed). A go.mod that fails any of these is NOT STRICT with the reason.
@@ -173,7 +175,9 @@ when ALL of these hold:
      are then NOT counted as fuzzed by that step (a `GAP`, plus a `NOTE`). A
      repository that keeps fuzzrun in a tools side module has no strict form
      but `go run github.com/go-fleettools/fuzzrun@vX.Y.Z run`; `wfaudit --fix`
-     (fleettools) has to stop writing the `go -C` form;
+     (fleettools) has to stop writing the `go -C` form. DIR is a literal
+     relative path: a `${{ … }}` in the `-C` argument (`go -C ${{ matrix.d }}`)
+     is NOT STRICT and credits no directory, the root included;
    - the `fuzzrun run` flags are a closed set, only `--long` flags: `--time
      --jobs --parallel --logs --max-load --package --dir`, `--dir` only as `.`.
      `--help`, `-h`, a bare `fuzzrun`, `./fuzzrun`, `$PWD/fuzzrun` and any
@@ -201,9 +205,12 @@ when ALL of these hold:
    the job fuzzes: the audit does not follow them;
 5. no `working-directory` on the step, on the job's or the workflow's
    `defaults.run`: it is refused whenever present (the audit does not follow
-   it; use `go -C DIR` or `--dir`);
-6. the steps BEFORE the fuzz step are a pinned `actions/checkout` or
-   `actions/setup-go` (full 40-hex SHA or a major tag `@vN`), or another
+   it): run the step from the root, which `go run …@vX.Y.Z run` does;
+6. the steps BEFORE the fuzz step are a pinned `actions/checkout` (no `with:`,
+   or only `fetch-depth` and `persist-credentials`) or `actions/setup-go`
+   (`with:` only `go-version`, `go-version-file`, `cache`), full 40-hex SHA or
+   a major tag `@vN` (`repository`, `ref`, `path`, `sparse-checkout` and
+   `submodules` change the tree that is fuzzed), or another
    strict fuzz step: any other `run:` (it can write `GITHUB_ENV` or
    `GITHUB_PATH`: `GOFLAGS=-n` makes `go test` run nothing) or `uses:` (a
    local action, `docker://`, another action, `@main`, `@v4.1.0`) is refused.

@@ -140,6 +140,9 @@ func commandProblemIn(script string, combos []combination, exact bool) string {
 	if !exact || len(combos) == 0 {
 		return exprProblem
 	}
+	if dirExpression(script) {
+		return "an expression in the -C directory: DIR must be a literal relative path, so the audit knows which directory is fuzzed"
+	}
 	for _, c := range combos {
 		s, ok := substitute(script, c)
 		if !ok {
@@ -608,11 +611,18 @@ func toleranceFindingsIn(src []byte, tc toolChecker) ([]finding, error) {
 			for _, pst := range steps.Content[:si] {
 				pst = resolve(pst)
 				if pk, u := mapGet(pst, "uses"); pk != nil {
-					if u == nil || !allowedUses.MatchString(strings.TrimSpace(u.Value)) {
+					use := ""
+					if u != nil {
+						use = strings.TrimSpace(u.Value)
+					}
+					if m := allowedUses.FindStringSubmatch(use); m == nil {
 						if !reported[pk.Line] {
 							reported[pk.Line] = true
 							out = append(out, finding{pk.Line, where + "a step before the fuzz step uses an action other than actions/checkout or actions/setup-go (pinned by full SHA or major tag): it may write GITHUB_ENV or GITHUB_PATH and change what the fuzz command runs"})
 						}
+					} else if why := withProblem(pst, m[1]); why != "" && !reported[pk.Line] {
+						reported[pk.Line] = true
+						out = append(out, finding{pk.Line, where + "a step before the fuzz step: " + why})
 					}
 					continue
 				}

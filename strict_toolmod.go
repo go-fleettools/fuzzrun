@@ -131,7 +131,7 @@ func modFileToolProblem(f *modfile.File, name string) string {
 			continue
 		}
 		named++
-		if t.Path != fuzzrunModule && t.Path != fuzzrunModule+"/cmd/fuzzrun" {
+		if t.Path != fuzzrunModule {
 			return fmt.Sprintf("go.mod declares the tool %s, not %s: `go tool fuzzrun` would run it", t.Path, fuzzrunModule)
 		}
 		if strings.Contains(name, "/") && t.Path != name {
@@ -159,12 +159,53 @@ func modFileToolProblem(f *modfile.File, name string) string {
 	if !pinned {
 		return "go.mod does not require " + fuzzrunModule
 	}
+	// ⛔ `go tool` links the WHOLE build list of the main module into fuzzrun, so a
+	// replace of any dependency (cobra, yaml, x/sys...) changes the program that
+	// runs, and so does an exclude that moves MVS: any of them is refused.
 	for _, r := range f.Replace {
-		if underFuzzrun(r.Old.Path) {
-			return fmt.Sprintf("go.mod replaces %s (by %s): the code that runs is not the release", r.Old.Path, r.New.Path)
+		return fmt.Sprintf("go.mod replaces %s (by %s): `go tool` builds fuzzrun with the whole build list of this module, so the code that runs is not the release", r.Old.Path, r.New.Path)
+	}
+	for _, x := range f.Exclude {
+		return fmt.Sprintf("go.mod excludes %s %s: it changes the build list `go tool` builds fuzzrun with", x.Mod.Path, x.Mod.Version)
+	}
+	return ""
+}
+
+// allowedWith: the only `with:` keys a pinned checkout or setup-go may carry
+// before a strict fuzz step. repository, ref, path, sparse-checkout and
+// submodules make the step fuzz another tree than the one whose targets the
+// audit counts.
+var allowedWith = map[string]map[string]bool{
+	"checkout": {"fetch-depth": true, "persist-credentials": true},
+	"setup-go": {"go-version": true, "go-version-file": true, "cache": true},
+}
+
+// withProblem judges the with: of an allowed action, or "".
+func withProblem(st *yaml.Node, action string) string {
+	_, w := mapGet(st, "with")
+	if w == nil {
+		return ""
+	}
+	if w.Kind != yaml.MappingNode {
+		return "actions/" + action + " has a with: that is not a mapping"
+	}
+	for i := 0; i+1 < len(w.Content); i += 2 {
+		if !allowedWith[action][w.Content[i].Value] {
+			return "actions/" + action + " with: " + w.Content[i].Value + " is not on the allowlist (it may check out or set up something else than this repository)"
 		}
 	}
 	return ""
+}
+
+// dirExpression: a -C argument that holds an expression is not a literal DIR.
+func dirExpression(script string) bool {
+	ws := strings.Fields(script)
+	for i := 0; i+1 < len(ws); i++ {
+		if ws[i] == "-C" && strings.Contains(ws[i+1], "${{") {
+			return true
+		}
+	}
+	return false
 }
 
 // minFuzzTime: the shortest -fuzztime / --time a strict step may ask for. Below
