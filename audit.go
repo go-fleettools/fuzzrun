@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -249,6 +250,31 @@ func substitute(s string, c combination) (string, bool) {
 }
 
 // isTrue reports a continue-on-error value that is the literal true.
+// fuzzrunWorkDir is the directory a `go -C DIR ... fuzzrun ... run` line starts
+// fuzzrun in ("." when no line of the script has that shape): the tool is run
+// with DIR as its working directory, so it fuzzes DIR, not the repository root.
+func fuzzrunWorkDir(script string) string {
+	script = strings.ReplaceAll(script, "\\\n", " ")
+	for _, line := range strings.Split(script, "\n") {
+		ws := strings.Fields(line)
+		for len(ws) > 0 && isAssignment(ws[0]) {
+			ws = ws[1:]
+		}
+		if len(ws) < 5 || ws[0] != "go" || ws[1] != "-C" || !strings.Contains(line, "fuzzrun") {
+			continue
+		}
+		// `go -C DIR install fuzzrun` and `go -C DIR tool -n fuzzrun` only build or
+		// name the program; `go -C DIR run PKG` and `go -C DIR tool NAME` run it in DIR.
+		if ws[3] != "run" && (ws[3] != "tool" || ws[4] == "-n") {
+			continue
+		}
+		if d := path.Clean(ws[2]); d != "." {
+			return d
+		}
+	}
+	return "."
+}
+
 func isTrue(v any) bool {
 	switch x := v.(type) {
 	case bool:
@@ -670,7 +696,7 @@ func auditAt(dir string, requireRoot bool) (*auditReport, error) {
 		// ⛔ the gate of fuzzrun#23: a fuzz step that cannot go red on exit 1.
 		var tol []finding
 		if strictGate {
-			tol, _ = toleranceFindings(b) // b was parsed as YAML just above: it cannot fail here
+			tol, _ = toleranceFindingsIn(b, dirToolChecker(dir)) // b was parsed as YAML just above: it cannot fail here
 		}
 		for _, x := range tol {
 			rep.tolerant = append(rep.tolerant, fmt.Sprintf("%s:%d: %s", base, x.line, x.msg))
@@ -699,7 +725,11 @@ func auditAt(dir string, requireRoot bool) (*auditReport, error) {
 				if isTrue(st.COE) || isTrue(job.COE) {
 					rep.blanket = append(rep.blanket, fmt.Sprintf("%s: job %s, %q: continue-on-error: true", base, jn, label))
 				}
-				if fuzzr {
+				if d := fuzzrunWorkDir(st.Run); fuzzr && d != "." {
+					// ⛔ G2: `go -C DIR tool fuzzrun run` starts fuzzrun IN DIR, so it
+					// fuzzes DIR's targets, not this repository's root.
+					rep.notes = append(rep.notes, fmt.Sprintf("%s: job %s, %q: fuzzrun runs in %s, so the targets of this directory are not counted as fuzzed by it", base, jn, label, d))
+				} else if fuzzr {
 					for _, t := range ts {
 						if len(fpk) == 0 || matchPkg(t.pkg, fpk) {
 							covered[t] = true

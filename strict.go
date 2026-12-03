@@ -305,6 +305,11 @@ func fuzzrunFlagsProblem(args []string) string {
 			}
 			val = args[i]
 		}
+		if name == "time" {
+			if why := fuzzTimeProblem("--time", val); why != "" {
+				return why
+			}
+		}
 		if name == "dir" && val != "." && val != "./" {
 			return "fuzzrun run --dir must be the module root (.): another directory is fuzzed while the audit counts this repository's targets as covered"
 		}
@@ -331,6 +336,11 @@ func goTestProblem(args []string) string {
 			}
 			if strings.HasPrefix(val, "-") {
 				return fmt.Sprintf("go test -%s has the value %q, which reads as a flag", name, val)
+			}
+			if name == "fuzztime" {
+				if why := fuzzTimeProblem("-fuzztime", val); why != "" {
+					return why
+				}
 			}
 			if name == "fuzz" {
 				if val == "" {
@@ -426,8 +436,11 @@ func jobCombinations(job *yaml.Node) ([]combination, bool) {
 // goflags is GOFLAGS on Windows. Or "".
 func hostileEnv(n *yaml.Node) string {
 	_, env := mapGet(n, "env")
-	if env == nil || env.Kind != yaml.MappingNode {
+	if env == nil {
 		return ""
+	}
+	if env.Kind != yaml.MappingNode {
+		return nonMappingEnv // `env: ${{ fromJSON(...) }}` names its variables at run time
 	}
 	for i := 0; i+1 < len(env.Content); i += 2 {
 		if !allowedAssign[env.Content[i].Value] {
@@ -515,8 +528,28 @@ func defaultShell(n *yaml.Node) string {
 	return ""
 }
 
-// toleranceFindings parses one workflow and returns its non-strict fuzz steps.
-func toleranceFindings(src []byte) ([]finding, error) {
+// scanFindings is toleranceFindingsIn for a caller that cannot read the
+// repository's go.mod (the scan, the generator): the go tool forms are then not
+// strict, because the program they run is not known.
+func scanFindings(src []byte) ([]finding, error) { return toleranceFindingsIn(src, nil) }
+
+// jobScripts are the scripts a run: becomes, one per matrix combination.
+func jobScripts(script string, combos []combination, exact bool) []string {
+	if !strings.Contains(script, "${{") || !exact || len(combos) == 0 {
+		return []string{script}
+	}
+	var out []string
+	for _, c := range combos {
+		if s, ok := substitute(script, c); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// toleranceFindingsIn parses one workflow and returns its non-strict fuzz steps;
+// tc judges the go.mod that a `go tool` step runs under (nil: not readable).
+func toleranceFindingsIn(src []byte, tc toolChecker) ([]finding, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(src, &doc); err != nil {
 		return nil, err
@@ -548,7 +581,8 @@ func toleranceFindings(src []byte) ([]finding, error) {
 		}
 		jobFuzz := false
 		combos, exact := jobCombinations(job)
-		for _, st := range steps.Content {
+		reported := map[int]bool{}
+		for si, st := range steps.Content {
 			st = resolve(st)
 			rk, run := mapGet(st, "run")
 			if run == nil || !isFuzzRun(run.Value) {
@@ -557,12 +591,58 @@ func toleranceFindings(src []byte) ([]finding, error) {
 			jobFuzz = true
 			where := "job " + jname + ": "
 			for _, scope := range []*yaml.Node{top, job, st} {
-				if name := hostileEnv(scope); name != "" {
+				switch name := hostileEnv(scope); name {
+				case "":
+				case nonMappingEnv:
+					out = append(out, finding{rk.Line, where + "env: is not a mapping, so the audit cannot read its variable names"})
+				default:
 					out = append(out, finding{rk.Line, where + "env " + name + " is not on the allowlist (GOMEMLIMIT GOMAXPROCS CGO_ENABLED GOAMD64): it can change what the fuzz command does"})
+				}
+			}
+			if k := workingDirKey(top, job, st); k != nil {
+				out = append(out, finding{k.Line, where + "working-directory (on the step, the job or in defaults.run) moves the fuzz command to a directory the audit does not follow: not strict, remove it and use `go -C DIR` or --dir ."})
+			}
+			// ⛔ G3: a step BEFORE the fuzz step can write GITHUB_ENV or GITHUB_PATH
+			// and set GOFLAGS=-n or a PATH that wins. Only a pinned checkout or
+			// setup-go, or another strict fuzz step, may come first.
+			for _, pst := range steps.Content[:si] {
+				pst = resolve(pst)
+				if pk, u := mapGet(pst, "uses"); pk != nil {
+					if u == nil || !allowedUses.MatchString(strings.TrimSpace(u.Value)) {
+						if !reported[pk.Line] {
+							reported[pk.Line] = true
+							out = append(out, finding{pk.Line, where + "a step before the fuzz step uses an action other than actions/checkout or actions/setup-go (pinned by full SHA or major tag): it may write GITHUB_ENV or GITHUB_PATH and change what the fuzz command runs"})
+						}
+					}
+					continue
+				}
+				if pk, pr := mapGet(pst, "run"); pk != nil {
+					if pr != nil && isFuzzRun(pr.Value) && commandProblemIn(pr.Value, combos, exact) == "" {
+						continue
+					}
+					if !reported[pk.Line] {
+						reported[pk.Line] = true
+						out = append(out, finding{pk.Line, where + "a run: step before the fuzz step can write GITHUB_ENV or GITHUB_PATH (GOFLAGS=-n makes go test run nothing): only a pinned actions/checkout, actions/setup-go or another strict fuzz step may come first"})
+					}
 				}
 			}
 			if why := commandProblemIn(run.Value, combos, exact); why != "" {
 				out = append(out, finding{rk.Line, where + why + "; write exactly `run: " + strictLine + "`"})
+			} else {
+				for _, s := range jobScripts(run.Value, combos, exact) {
+					dir, name, ok := goToolUse(s)
+					if !ok {
+						continue
+					}
+					why := "go.mod was not read (this scan sees one file): the program `go tool " + name + "` runs is not known"
+					if tc != nil {
+						why = tc(dir, name)
+					}
+					if why != "" {
+						out = append(out, finding{rk.Line, where + "go tool " + name + " in " + dir + ": " + why + "; use `go run " + fuzzrunModule + "@" + fuzzrunVersion + " run`"})
+						break
+					}
+				}
 			}
 			shell := jobShell
 			if _, s := mapGet(st, "shell"); s != nil {

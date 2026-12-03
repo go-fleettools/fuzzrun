@@ -177,7 +177,7 @@ func scanRepo(client *http.Client, base, org, repo string, files []string) strin
 		if len(b) > maxBody {
 			return fmt.Sprintf("%s/%s NOT READ %s: over 1 MB", org, repo, f)
 		}
-		fs, err := toleranceFindings(b)
+		fs, err := scanFindings(b)
 		if err != nil {
 			return fmt.Sprintf("%s/%s NOT READ %s: does not parse: %v", org, repo, f, err)
 		}

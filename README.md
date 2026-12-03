@@ -154,19 +154,37 @@ when ALL of these hold:
      test` follows `go test`;
    - `go run github.com/go-fleettools/fuzzrun@vX.Y.Z run …` (or
      `…/fuzzrun/cmd/fuzzrun@vX.Y.Z`), at v0.7.0 or later;
-   - `go tool fuzzrun run …` or `go tool github.com/go-fleettools/fuzzrun run …`;
-   - `go -C DIR tool fuzzrun run …`, DIR relative and without `..`: **this is
-     the form `wfaudit --fix` must write**. The `"$(go -C DIR tool -n
-     fuzzrun)" run` form is NOT STRICT (a `$(`, a quote and a `)` are outside
-     the alphabet); wfaudit (fleettools) writes it today and has to change to
-     the `go -C` form;
+   - `go tool fuzzrun run …` or `go tool github.com/go-fleettools/fuzzrun run …`,
+     and `go -C DIR tool fuzzrun run …` (DIR relative, without `..`), **only
+     when the audit has read the go.mod that applies** (the repository's, or
+     DIR's for `-C`; the scan, which sees one file, cannot, so it counts these
+     NOT STRICT): `go tool` runs whatever that go.mod names `fuzzrun`. The
+     `tool` directive must be `github.com/go-fleettools/fuzzrun` (the main
+     package is at the module root; `…/cmd/fuzzrun` is accepted too), it must
+     be the ONLY tool whose last element is `fuzzrun`, `require` must name a
+     released `vX.Y.Z` of the module at v0.7.0 or later (no pseudo-version),
+     there must be no `replace` of the module or of a path below it, no
+     `vendor` directory, and no `go.work` at or above the directory (any,
+     whether or not it `use`s the module: refused, which is stricter than
+     needed). A go.mod that fails any of these is NOT STRICT with the reason.
+     The `"$(go -C DIR tool -n fuzzrun)" run` form is NOT STRICT (a `$(`, a
+     quote and a `)` are outside the alphabet);
+   - **`go -C DIR` fuzzes DIR**, not the root: the targets of the repository
+     are then NOT counted as fuzzed by that step (a `GAP`, plus a `NOTE`). A
+     repository that keeps fuzzrun in a tools side module has no strict form
+     but `go run github.com/go-fleettools/fuzzrun@vX.Y.Z run`; `wfaudit --fix`
+     (fleettools) has to stop writing the `go -C` form;
    - the `fuzzrun run` flags are a closed set, only `--long` flags: `--time
      --jobs --parallel --logs --max-load --package --dir`, `--dir` only as `.`.
      `--help`, `-h`, a bare `fuzzrun`, `./fuzzrun`, `$PWD/fuzzrun` and any
      other path are refused;
+   - the duration of `--time` and `-fuzztime` is a Go duration of **at least
+     10s**: `1x` or any `Nx` count of executions, `0` and `5s` are refused (a
+     step that fuzzes for nothing is green over everything);
    - an optional leading `NAME=value` with NAME in `GOMEMLIMIT GOMAXPROCS
      CGO_ENABLED GOAMD64` and nothing else; `env:` (step, job or workflow)
-     may set those names only.
+     may set those names only, and is a mapping (a scalar such as
+     `env: ${{ fromJSON(…) }}` names its variables at run time: refused).
    Consequence: an anchored pattern (`-fuzz '^FuzzA$'`), quotes and `$VAR`
    cannot be written, so a `go test` step that needs them is NOT STRICT: use
    `fuzzrun run`;
@@ -180,7 +198,18 @@ when ALL of these hold:
    and neither has an `if:` other than absent, `always()`, `success()` or
    `!cancelled()` (also as `${{ … }}`);
 4. the job and its steps use no YAML anchor, alias or `<<` merge key where
-   the job fuzzes: the audit does not follow them.
+   the job fuzzes: the audit does not follow them;
+5. no `working-directory` on the step, on the job's or the workflow's
+   `defaults.run`: it is refused whenever present (the audit does not follow
+   it; use `go -C DIR` or `--dir`);
+6. the steps BEFORE the fuzz step are a pinned `actions/checkout` or
+   `actions/setup-go` (full 40-hex SHA or a major tag `@vN`), or another
+   strict fuzz step: any other `run:` (it can write `GITHUB_ENV` or
+   `GITHUB_PATH`: `GOFLAGS=-n` makes `go test` run nothing) or `uses:` (a
+   local action, `docker://`, another action, `@main`, `@v4.1.0`) is refused.
+   Steps AFTER the fuzz step are not judged (`upload-artifact` after it is
+   the intended shape). A local action or a `container:` is outside what the
+   audit can see: it reads the workflow file, not what the runner executes.
 
 Anything else is `NOT STRICT file:line: why`, followed by the exact line to
 write (`run: go run github.com/go-fleettools/fuzzrun@… run --time 3m …`); the
@@ -213,7 +242,8 @@ exit is red; the deadline is exit 0), the crasher uploaded `if: failure()` and
 the per-target logs `if: always()`. Every job fuzzing with one `go test -fuzz`
 step per target gets that one `fuzzrun run` step, and a `fuzzrun run` step the
 audit refuses (`NOT STRICT`) is replaced the same way, key by key: the indent,
-`name`, `id`, `env`, `working-directory` and the flags the step passed are kept;
+`name`, `id`, `env` and the flags the step passed are kept (a `working-directory`
+is kept too and the result is then reported `still NOT STRICT`);
 `run`, `shell`, `continue-on-error` and a bad `if:` are replaced or dropped. A
 step whose arguments cannot be carried (a `$(…)`, a quoted argument) is an
 error: edit it by hand. A step that is not a `fuzzrun run` or `go test -fuzz`

@@ -164,28 +164,26 @@ func TestFindingsRefuseComputedMatrix(t *testing.T) {
 // Controls: strict shapes pass, and `if: always()`, which cannot mask a failure.
 func TestAuditAcceptsStrictFuzzSteps(t *testing.T) {
 	for name, wf := range map[string]string{
-		"plain":                     stepWF("", fz),
-		"if: always() on a step":    stepWF("        if: always()\n", fz),
-		"if: success()":             stepWF("        if: success()\n", fz),
-		"if: !cancelled()":          stepWF("        if: ${{ !cancelled() }}\n", fz),
-		"continue-on-error: false":  stepWF("        continue-on-error: false\n", fz),
-		"shell: bash":               stepWF("        shell: bash\n", fz),
-		"shell: sh":                 stepWF("        shell: sh\n", fz),
-		"shell: bash -e {0}":        stepWF("        shell: bash -e {0}\n", fz),
-		"shell: bash -eo pipefail":  stepWF("        shell: bash -eo pipefail {0}\n", fz),
-		"env and working-directory": stepWF("        working-directory: sub\n        env:\n          GOMEMLIMIT: 2GiB\n", fz),
-		"static matrix arg":         "on: push\njobs:\n  fuzz:\n    runs-on: x\n    strategy:\n      matrix:\n        jobs: [1, 2]\n    steps:\n      - run: " + fz + " --jobs ${{ matrix.jobs }}\n",
-		"go test -fuzz":             stepWF("", "go test -run=NoSuchTest -fuzz=FuzzA -fuzztime=1m ./..."),
-		"go tool fuzzrun":           stepWF("", "go -C tools tool github.com/go-fleettools/fuzzrun run --time 3m"),
-		"go -C short tool name":     stepWF("", "go -C tools/fuzzrun tool fuzzrun run --time 3m --jobs 2 --logs fuzz-logs"),
-		"cmd/fuzzrun pinned":        stepWF("", "go run github.com/go-fleettools/fuzzrun/cmd/fuzzrun@v0.10.0 run --dir . --max-load 4"),
-		"env assignment first":      stepWF("", "GOMEMLIMIT=2GiB "+fz),
-		"gotip":                     stepWF("", "gotip test -fuzz=FuzzA -fuzztime=1m ./..."),
-		"workflow defaults bash":    "on: push\ndefaults:\n  run:\n    shell: bash\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - run: " + fz + "\n",
-		"job defaults bash -e {0}":  "on: push\njobs:\n  fuzz:\n    runs-on: x\n    defaults:\n      run:\n        shell: bash -e {0}\n    steps:\n      - run: " + fz + "\n",
-		"non-fuzz steps may mask":   stepWF("", fz) + "      - run: go vet ./... || true\n        continue-on-error: true\n      - uses: actions/upload-artifact@v7\n        if: always()\n        continue-on-error: true\n",
-		"generated workflow":        freshWorkflow,
-		"lz4-style go test steps": strictHead + "    steps:\n      - name: fuzz a\n        working-directory: lz4\n        run: go test -run=NoSuchTest -fuzz=FuzzDecode -fuzztime=30s .\n" +
+		"plain":                    stepWF("", fz),
+		"if: always() on a step":   stepWF("        if: always()\n", fz),
+		"if: success()":            stepWF("        if: success()\n", fz),
+		"if: !cancelled()":         stepWF("        if: ${{ !cancelled() }}\n", fz),
+		"continue-on-error: false": stepWF("        continue-on-error: false\n", fz),
+		"shell: bash":              stepWF("        shell: bash\n", fz),
+		"shell: sh":                stepWF("        shell: sh\n", fz),
+		"shell: bash -e {0}":       stepWF("        shell: bash -e {0}\n", fz),
+		"shell: bash -eo pipefail": stepWF("        shell: bash -eo pipefail {0}\n", fz),
+		"env":                      stepWF("        env:\n          GOMEMLIMIT: 2GiB\n", fz),
+		"static matrix arg":        "on: push\njobs:\n  fuzz:\n    runs-on: x\n    strategy:\n      matrix:\n        jobs: [1, 2]\n    steps:\n      - run: " + fz + " --jobs ${{ matrix.jobs }}\n",
+		"go test -fuzz":            stepWF("", "go test -run=NoSuchTest -fuzz=FuzzA -fuzztime=1m ./..."),
+		"cmd/fuzzrun pinned":       stepWF("", "go run github.com/go-fleettools/fuzzrun/cmd/fuzzrun@v0.10.0 run --dir . --max-load 4"),
+		"env assignment first":     stepWF("", "GOMEMLIMIT=2GiB "+fz),
+		"gotip":                    stepWF("", "gotip test -fuzz=FuzzA -fuzztime=1m ./..."),
+		"workflow defaults bash":   "on: push\ndefaults:\n  run:\n    shell: bash\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - run: " + fz + "\n",
+		"job defaults bash -e {0}": "on: push\njobs:\n  fuzz:\n    runs-on: x\n    defaults:\n      run:\n        shell: bash -e {0}\n    steps:\n      - run: " + fz + "\n",
+		"non-fuzz steps may mask":  stepWF("", fz) + "      - run: go vet ./... || true\n        continue-on-error: true\n      - uses: actions/upload-artifact@v7\n        if: always()\n        continue-on-error: true\n",
+		"generated workflow":       freshWorkflow,
+		"lz4-style go test steps": strictHead + "    steps:\n      - name: fuzz a\n        run: go test -run=NoSuchTest -fuzz=FuzzDecode -fuzztime=30s .\n" +
 			"      - name: fuzz b\n        run: go test -run=NoSuchTest -fuzz=FuzzEncode -fuzztime=30s ./x\n",
 		"pinned v0.8.0 with --package": strictHead + "    steps:\n      - run: go run github.com/go-fleettools/fuzzrun@v0.8.0 run --package ./x --time 1m\n",
 	} {
@@ -453,8 +451,10 @@ func TestRewriteKeepsIndentationKeysAndFlags(t *testing.T) {
 				t.Errorf("pad %d kept %q:\n%s", len(pad), gone, got)
 			}
 		}
-		if fs, _ := toleranceFindings([]byte(got)); len(fs) != 0 {
-			t.Errorf("pad %d: still not strict: %v\n%s", len(pad), fs, got)
+		// the rewrite keeps the user's working-directory, and `workflow` then says
+		// "still NOT STRICT" for it (G2): that is the ONLY finding left.
+		if fs, _ := toleranceFindings([]byte(got)); len(fs) != 1 || !strings.Contains(fs[0].msg, "working-directory") {
+			t.Errorf("pad %d: want the working-directory finding alone: %v\n%s", len(pad), fs, got)
 		}
 	}
 }

@@ -496,7 +496,7 @@ Exit status: 0 changed (or would change), 1 nothing to change, 2 could not.`,
 }
 
 func mustFindings(src string) []finding {
-	fs, _ := toleranceFindings([]byte(src))
+	fs, _ := scanFindings([]byte(src))
 	return fs
 }
 
