@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("jobs: &j\n  a: *j\n  b:\n    steps: *j\n  c: [1, 2]\n  d:\n    steps:\n      - run: [x]\n      - null\n      - run: \"\\\\\"\n")

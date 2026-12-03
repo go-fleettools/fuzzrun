@@ -40,7 +40,10 @@ type auditReport struct {
 	targets []target
 	gaps    []gap
 	blanket []string // "file: job/step" fuzz steps under continue-on-error: true
-	notes   []string
+	// tolerant lists "file:line: why" for every fuzz step whose failure cannot
+	// turn the job red (see strict.go).
+	tolerant []string
+	notes    []string
 	// uncertain lists fuzz steps the audit cannot read (a -fuzz pattern computed
 	// at run time, a make target, a script, a working-directory). When there are
 	// any, the uncovered targets are unsure, not gaps: the step might fuzz them.
@@ -664,6 +667,14 @@ func auditAt(dir string, requireRoot bool) (*auditReport, error) {
 			return nil, fmt.Errorf("%s: %w", filepath.Base(f), err)
 		}
 		base := filepath.ToSlash(filepath.Join(".github", "workflows", filepath.Base(f)))
+		// ⛔ the gate of fuzzrun#23: a fuzz step that cannot go red on exit 1.
+		tol, err := toleranceFindings(b)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", filepath.Base(f), err)
+		}
+		for _, x := range tol {
+			rep.tolerant = append(rep.tolerant, fmt.Sprintf("%s:%d: %s", base, x.line, x.msg))
+		}
 		jobs := make([]string, 0, len(wf.Jobs))
 		for j := range wf.Jobs {
 			jobs = append(jobs, j)
@@ -820,29 +831,40 @@ func (r *auditReport) write(out io.Writer) {
 	for _, b := range r.blanket {
 		fmt.Fprintln(out, "BLANKET", b)
 	}
+	for _, b := range r.tolerant {
+		fmt.Fprintln(out, "TOLERANT", b)
+	}
 	for _, u := range r.uncertain {
 		fmt.Fprintln(out, "UNCERTAIN step", u)
 	}
 	for _, g := range r.unsure {
 		fmt.Fprintf(out, "UNCERTAIN %s %s: %s, and a step the audit cannot read may fuzz it\n", g.t.pkg, g.t.name, g.reason)
 	}
-	fmt.Fprintf(out, "audit: %d targets, %d without a workflow, %d blanket continue-on-error, %d uncertain\n",
-		len(r.targets), len(r.gaps), len(r.blanket), len(r.unsure))
+	fmt.Fprintf(out, "audit: %d targets, %d without a workflow, %d blanket continue-on-error, %d uncertain, %d tolerant\n",
+		len(r.targets), len(r.gaps), len(r.blanket), len(r.unsure), len(r.tolerant))
 }
 
 func auditCmd() *cobra.Command {
 	var dir string
 	cmd := &cobra.Command{
 		Use:   "audit",
-		Short: "Report the fuzz targets no workflow fuzzes, and fuzz steps under a blanket continue-on-error",
+		Short: "Report the fuzz targets no workflow fuzzes, and fuzz steps that tolerate exit 1 (a crasher)",
 		Long: `Parses the test files of the module at --dir for FuzzXxx targets, reads
 .github/workflows/*.yml and reports each target no workflow fuzzes. A step that
 runs "fuzzrun run" covers every target; otherwise only a "go test -fuzz"
 that go test would really run counts (the pattern is an unanchored regexp, must
 match exactly one target, and the step must name a single package).
 
-Exit status: 0 everything covered (or no targets), 1 gaps or a blanket
-continue-on-error, 2 nothing could be read (no go.mod, no workflows, a parse error,
+A fuzz step that cannot go red on exit 1 (fuzzrun's "crash or failure") is
+refused as a TOLERANT line, file:line: a status test letting 1 pass ("-ge 2"),
+"|| true" / "|| :" / "|| exit 0" / "; true" or a trailing "exit 0", "set +e"
+with no status test that fails on 1, a pipe to another command without
+pipefail, continue-on-error on the step or the job (any value but false), and a
+step whose if: is false. "if: always()" is not one: a failed step still fails
+its job.
+
+Exit status: 0 everything covered (or no targets), 1 gaps, a blanket
+continue-on-error or a tolerant fuzz step, 2 nothing could be read (no go.mod, no workflows, a parse error,
 or every target uncertain because no step fuzzing it could be read).`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -851,7 +873,7 @@ or every target uncertain because no step fuzzing it could be read).`,
 				return &exitError{2, err}
 			}
 			rep.write(cmd.OutOrStdout())
-			if len(rep.gaps)+len(rep.blanket) > 0 {
+			if len(rep.gaps)+len(rep.blanket)+len(rep.tolerant) > 0 {
 				return &exitError{code: 1}
 			}
 			// ⛔ EVERY TARGET UNCERTAIN IS AN AUDIT THAT DECIDED NOTHING, and it

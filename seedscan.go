@@ -172,8 +172,14 @@ func scanRepo(client *http.Client, base, org, repo string) string {
 		return fmt.Sprintf("%s/%s NOT READ HTTP %d", org, repo, resp.StatusCode)
 	}
 	s := string(b)
+	// tolerant: the gate of `fuzzrun audit` (strict.go) over the file, or the
+	// `-ge 2` text the first version of this scan looked for.
+	tolerant := strings.Contains(s, "-ge 2")
+	if fs, err := toleranceFindings(b); err == nil && len(fs) > 0 {
+		tolerant = true
+	}
 	return fmt.Sprintf("%s/%s fuzzrun=%v tolerant=%v continue-on-error=%v", org, repo,
-		strings.Contains(s, "fuzzrun"), strings.Contains(s, "-ge 2"), strings.Contains(s, "continue-on-error: true"))
+		strings.Contains(s, "fuzzrun"), tolerant, strings.Contains(s, "continue-on-error: true"))
 }
 
 func scanCmd() *cobra.Command {

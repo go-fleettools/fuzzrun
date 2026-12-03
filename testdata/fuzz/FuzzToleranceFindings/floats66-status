@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("jobs:\n  f:\n    steps:\n      - run: |\n          set +e\n          fuzzrun run\n          status=$?\n          if [ \"$status\" -ge 2 ]; then exit \"$status\"; fi\n")

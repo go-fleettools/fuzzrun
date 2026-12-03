@@ -65,10 +65,12 @@ func TestAuditFloatsOld(t *testing.T) {
 	}
 }
 
+// floats-new is #66 as written: every target covered, but its step tolerates
+// exit 1, so the audit is red (the gate of fuzzrun#23, strict_test.go).
 func TestAuditFloatsNew(t *testing.T) {
 	out, _, code := execute(t, "audit", "--dir", subjNew)
-	if code != 0 {
-		t.Fatalf("exit %d, want 0\n%s", code, out)
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, out)
 	}
 	if !strings.Contains(out, "audit: 18 targets, 0 without a workflow, 0 blanket continue-on-error") {
 		t.Fatalf("summary wrong:\n%s", out)

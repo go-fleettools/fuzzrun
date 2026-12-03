@@ -13,26 +13,23 @@ import (
 )
 
 // fuzzrunVersion is the release the generated workflows run.
-const fuzzrunVersion = "v0.5.0"
+const fuzzrunVersion = "v0.10.0"
 
-// The fuzz step is the one of go-simd/floats#66: exit 2 (the run could not be
-// made) is red, exit 1 (a crasher, or the benign -fuzztime deadline flake) is
-// tolerated, because a blanket continue-on-error reported a run that never
-// started as green after 15 seconds.
-const fuzzStepText = `      # fuzzrun exits 2 when the run could not be made (no targets, go missing,
-      # a toolchain it refuses): that is red. It exits 1 for a CRASH or for the
-      # benign deadline flake: tolerated here, the summary names any crasher and
-      # its corpus is uploaded below. A blanket continue-on-error hid exactly the
-      # first case: a run that never started was reported green.
+// ⛔ THE FUZZ STEP IS STRICT: ANY NON-ZERO EXIT OF fuzzrun FAILS IT.
+//
+// Since v0.7.0 fuzzrun exits 0 for a pass or the benign -fuzztime deadline, 1 for
+// a CRASH or an unexplained FAIL, 2 for a run that could not be made. The step
+// of go-simd/floats#66 tolerated exit 1 (`set +e`, `-ge 2`) from when exit 1 also
+// meant the deadline flake; afterwards it hid exactly what the lane exists to
+// find, and a nightly that found a crasher finished green (go-authn/scim
+// FuzzFoldKey, 2026-12-03; fuzzrun#23). `fuzzrun audit` now refuses that form.
+const fuzzStepText = `      # fuzzrun exits 0 for a pass or the benign deadline, 1 for a CRASH or a
+      # failure, 2 when the run could not be made: any non-zero exit is red, and the
+      # crasher input is uploaded below. Do NOT tolerate exit 1 here (a shell
+      # status test, "|| true", continue-on-error): that is a lane that cannot
+      # report a crasher. fuzzrun audit refuses it.
       - name: fuzz every target (found by parsing, not listed)
-        run: |
-          set +e
-          go run github.com/go-fleettools/fuzzrun@` + fuzzrunVersion + ` run --time 3m --jobs 2 --parallel 2 --logs fuzz-logs
-          status=$?
-          if [ "$status" -ge 2 ]; then
-            echo "::error::fuzzrun could not run (exit $status)"
-            exit "$status"
-          fi
+        run: go run github.com/go-fleettools/fuzzrun@` + fuzzrunVersion + ` run --time 3m --jobs 2 --parallel 2 --logs fuzz-logs
 `
 
 const oldComment = `# Steps are continue-on-error so the benign deadline flake never reds this workflow;
@@ -40,12 +37,21 @@ const oldComment = `# Steps are continue-on-error so the benign deadline flake n
 # (add it under testdata/fuzz to turn it into a permanent ci.yml regression case).
 `
 
-const newComment = `# The fuzz step tolerates fuzzrun's exit 1 (a crasher, or the benign deadline
+// tolerantComment is the header older fuzzrun versions wrote above the tolerant step.
+const tolerantComment = `# The fuzz step tolerates fuzzrun's exit 1 (a crasher, or the benign deadline
 # flake) so the flake never reds this workflow; any real crasher is printed in the
 # summary and its input is uploaded as an artifact (add it under testdata/fuzz to
 # turn it into a permanent ci.yml regression case). Exit 2, a run that could not
 # be made, is red.
-#
+`
+
+const strictNote = `# The fuzz step is strict: any non-zero exit of fuzzrun (1 = a crasher or a
+# failure, 2 = a run that could not be made) is red. The benign deadline is exit 0.
+# A crasher's input is uploaded as an artifact (add it under testdata/fuzz to
+# turn it into a permanent ci.yml regression case).
+`
+
+const newComment = strictNote + `#
 # The targets are NOT listed here. fuzzrun finds every ` + "`func FuzzXxx(f *testing.F)`" + `
 # by parsing the test files, so a new target is fuzzed without anyone remembering
 # to add a step.
@@ -76,7 +82,7 @@ jobs:
       - uses: actions/setup-go@v7
         with: { go-version: '1.27.4' }
 ` + fuzzStepText + `      - name: upload any fuzz-discovered corpus
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: fuzz-findings-${{ matrix.arch }}
@@ -106,6 +112,19 @@ func stepField(st *yaml.Node, key string) string {
 }
 
 func isGoTestFuzz(st *yaml.Node) bool { return goTestFuzzRun.MatchString(stepField(st, "run")) }
+
+// isTolerantFuzzrun: a step already running `fuzzrun run` in a form that lets
+// exit 1 pass, which the strict step replaces.
+func isTolerantFuzzrun(st *yaml.Node) bool {
+	run := stepField(st, "run")
+	if _, fz, _ := scanRun(run); !fz {
+		return false
+	}
+	return len(runFindings(run, stepField(st, "shell") == "bash")) > 0
+}
+
+// needsRewrite: a step the rewrite replaces by the strict fuzzrun step.
+func needsRewrite(st *yaml.Node) bool { return isGoTestFuzz(st) || isTolerantFuzzrun(st) }
 
 // rewriteWorkflow turns every job of src that fuzzes with one `go test -fuzz`
 // step per target into the fuzzrun form. It returns the new text and the number
@@ -167,7 +186,7 @@ func rewriteWorkflow(src string) (string, int, error) {
 				end--
 			}
 			bs = append(bs, blk{st.Line - 1, end, st})
-			if isGoTestFuzz(st) {
+			if needsRewrite(st) {
 				anyFuzz = true
 			}
 		}
@@ -178,7 +197,7 @@ func rewriteWorkflow(src string) (string, int, error) {
 		inserted := false
 		for _, b := range bs {
 			switch {
-			case isGoTestFuzz(b.node):
+			case needsRewrite(b.node):
 				replaced++
 				txt := ""
 				if !inserted {
@@ -214,7 +233,9 @@ func rewriteWorkflow(src string) (string, int, error) {
 		sb.WriteString(lines[i])
 		i++
 	}
-	return strings.Replace(sb.String(), oldComment, newComment, 1), replaced, nil
+	res := strings.Replace(sb.String(), oldComment, newComment, 1)
+	res = strings.Replace(res, tolerantComment, strictNote, 1)
+	return res, replaced, nil
 }
 
 func workflowCmd() *cobra.Command {
@@ -225,10 +246,14 @@ func workflowCmd() *cobra.Command {
 		Short: "Rewrite the nightly fuzz workflow to run fuzzrun (or create it)",
 		Long: `Rewrites .github/workflows/fuzz.yml so that every job fuzzing with one
 "go test -fuzz" step per target runs "fuzzrun run" instead, the form of
-go-simd/floats#66: the targets are found by parsing, exit 2 is red, exit 1 is
-tolerated, and the per-target logs are uploaded. Jobs are found by parsing the
-YAML under the top-level jobs key; "gotip test" steps are left alone. When
-there is no fuzz.yml, a nightly one is created.
+go-simd/floats#66, but STRICT: the targets are found by parsing, any non-zero
+exit of fuzzrun (1 a crasher, 2 a run that could not be made) is red, the
+crasher is uploaded on failure and the per-target logs always. A fuzzrun step an
+earlier version wrote that tolerates exit 1 (set +e / -ge 2, || true) is
+replaced too; "fuzzrun audit" refuses that form. Jobs are found by parsing the
+YAML under the top-level jobs key; "gotip test" steps are left alone. A
+job-level continue-on-error is reported by audit, not rewritten. When there is
+no fuzz.yml, a nightly one is created.
 
 Without --write, says what would change and writes nothing.
 

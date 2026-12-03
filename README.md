@@ -130,9 +130,32 @@ of `GAP`; they do not fail the audit — unless **every** target is uncertain.
 Then the audit decided nothing, and that is exit `2`, not the `0` it gave before
 v0.8.0: an answer not obtained is not a negative.
 
+⛔ **A fuzz step that tolerates exit 1 is refused.** fuzzrun's exit 1 is a crash
+or a failure; a step written so that it cannot go red on it finishes a nightly
+GREEN over a crasher (go-authn/scim `FuzzFoldKey`, 2026-12-03: the form
+`set +e` … `if [ "$status" -ge 2 ]` that `fuzzrun workflow` wrote until this
+release). `audit` prints a `TOLERANT file:line: why` line, counts it in the
+summary (`N tolerant`) and exits `1`, for a fuzz step (`fuzzrun run` or
+`go test -fuzz`) that has:
+
+- a status test letting 1 pass (`-ge 2`, `-gt 1`, `-eq 2`, `>= 2`);
+- `|| true`, `|| :`, `|| exit 0`, `|| echo …`, `; true`, or an `exit 0` after it;
+- `set +e` with no status test that fails on 1 (and the fuzz command not last);
+- the fuzz command piped (`| tee log`) without `pipefail` (`shell: bash` has it,
+  the default shell does not);
+- `continue-on-error` on the step or on its job, with any value but `false`
+  (an expression such as `${{ matrix.experimental }}` counts: it may be true);
+- an `if:` that is false, so the step never runs.
+
+`if: always()` on the fuzz step is **not** refused: a failed step still fails its
+job (GitHub's workflow syntax: only `continue-on-error` prevents it); on the
+upload steps it is what you want. The detector is
+`toleranceFindings` (`strict.go`), fuzzed with a committed corpus
+(`FuzzToleranceFindings`). `fuzzrun scan` uses it too.
+
 Exit status: `0` everything covered, or some covered and the rest uncertain (a
-repository with no targets is `0` with a note), `1` gaps or a blanket
-`continue-on-error`, `2` nothing could be read (no `go.mod`, no workflows, a
+repository with no targets is `0` with a note), `1` gaps, a blanket
+`continue-on-error` or a tolerant fuzz step, `2` nothing could be read (no `go.mod`, no workflows, a
 parse error, or every target uncertain).
 
 `fuzzrun census --root <dir> [--report file]` runs the audit over every
@@ -145,9 +168,14 @@ report with the counts.
 fuzzrun workflow --dir <repo> [--write]
 ```
 
-Rewrites `.github/workflows/fuzz.yml` into the form of go-simd/floats#66: every
-job fuzzing with one `go test -fuzz` step per target gets one `fuzzrun run` step
-(exit 2 red, exit 1 tolerated) and a per-target logs artifact. Jobs are found by
+Rewrites `.github/workflows/fuzz.yml` into the form of go-simd/floats#66 with a
+**strict** step (`fuzzrun@v0.10.0`, no `set +e`, no status test: any non-zero
+exit is red; the deadline is exit 0), the crasher uploaded `if: failure()` and
+the per-target logs `if: always()`. Every job fuzzing with one `go test -fuzz`
+step per target gets that one `fuzzrun run` step, and a `fuzzrun run` step an
+earlier version wrote that tolerates exit 1 (what `audit` refuses) is replaced
+the same way; a job-level `continue-on-error` is reported by `audit`, not
+rewritten. Jobs are found by
 parsing the YAML under the top-level `jobs:` key; `gotip test` steps are left
 alone. With no `fuzz.yml`, a nightly one is created. Without `--write` it only
 says what would change. Exit `0` changed, `1` nothing to change, `2` could not.
