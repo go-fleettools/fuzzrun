@@ -144,8 +144,8 @@ func TestCollapseSubstUnclosedIsLinear(t *testing.T) {
 // branches the audit reports 0 gaps; before this change it reported 8 and 5 here.
 func TestAuditGoAuthnFixtures(t *testing.T) {
 	for _, c := range []struct{ dir, summary string }{
-		{"testdata/toolshapes/revocation", "audit: 8 targets, 0 without a workflow, 0 blanket continue-on-error, 0 uncertain, 1 tolerant"},
-		{"testdata/toolshapes/scim", "audit: 8 targets, 0 without a workflow, 0 blanket continue-on-error, 0 uncertain, 1 tolerant"},
+		{"testdata/toolshapes/revocation", "audit: 8 targets, 0 without a workflow, 0 blanket continue-on-error, 0 uncertain, 1 not strict"},
+		{"testdata/toolshapes/scim", "audit: 8 targets, 0 without a workflow, 0 blanket continue-on-error, 0 uncertain, 1 not strict"},
 	} {
 		t.Run(filepath.Base(c.dir), func(t *testing.T) {
 			out, _, code := execute(t, "audit", "--dir", c.dir)
@@ -220,12 +220,12 @@ func TestAuditWfauditRewrittenForms(t *testing.T) {
 				}
 				return
 			}
-			want := 0
-			if name == "block.yml" { // the `-ge 2` form: covered, and refused
-				want = 1
-			}
-			if code != want || !strings.Contains(out, "audit: 1 targets, 0 without a workflow") || strings.Contains(out, "TOLERANT") != (want == 1) {
-				t.Fatalf("exit %d, want %d:\n%s", code, want, out)
+			// Covered, and refused by the allowlist: block.yml is the `-ge 2`
+			// form, the others reach the program through a command
+			// substitution or a second command, which the audit cannot
+			// prove keeps fuzzrun's exit status (fuzzrun#28).
+			if code != 1 || !strings.Contains(out, "audit: 1 targets, 0 without a workflow") || !strings.Contains(out, "NOT STRICT") {
+				t.Fatalf("exit %d, want 1 with a NOT STRICT line:\n%s", code, out)
 			}
 			p := filepath.Join(d, ".github/workflows", name)
 			b, _ := os.ReadFile(p)

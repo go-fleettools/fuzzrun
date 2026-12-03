@@ -829,7 +829,7 @@ func (r *auditReport) write(out io.Writer) {
 		fmt.Fprintln(out, "BLANKET", b)
 	}
 	for _, b := range r.tolerant {
-		fmt.Fprintln(out, "TOLERANT", b)
+		fmt.Fprintln(out, "NOT STRICT", b)
 	}
 	for _, u := range r.uncertain {
 		fmt.Fprintln(out, "UNCERTAIN step", u)
@@ -837,7 +837,7 @@ func (r *auditReport) write(out io.Writer) {
 	for _, g := range r.unsure {
 		fmt.Fprintf(out, "UNCERTAIN %s %s: %s, and a step the audit cannot read may fuzz it\n", g.t.pkg, g.t.name, g.reason)
 	}
-	fmt.Fprintf(out, "audit: %d targets, %d without a workflow, %d blanket continue-on-error, %d uncertain, %d tolerant\n",
+	fmt.Fprintf(out, "audit: %d targets, %d without a workflow, %d blanket continue-on-error, %d uncertain, %d not strict\n",
 		len(r.targets), len(r.gaps), len(r.blanket), len(r.unsure), len(r.tolerant))
 }
 
@@ -852,16 +852,20 @@ runs "fuzzrun run" covers every target; otherwise only a "go test -fuzz"
 that go test would really run counts (the pattern is an unanchored regexp, must
 match exactly one target, and the step must name a single package).
 
-A fuzz step that cannot go red on exit 1 (fuzzrun's "crash or failure") is
-refused as a TOLERANT line, file:line: a status test letting 1 pass ("-ge 2"),
-"|| true" / "|| :" / "|| exit 0" / "; true" or a trailing "exit 0", "set +e"
-with no status test that fails on 1, a pipe to another command without
-pipefail, continue-on-error on the step or the job (any value but false), and a
-step whose if: is false. "if: always()" is not one: a failed step still fails
-its job.
+A fuzz step is accepted only when it is strict (an allowlist: shell has
+unboundedly many ways to swallow an exit status). Anything else is a
+"NOT STRICT file:line: why" line, with the exact run: to write. Strict means
+ALL of: the run: is ONE simple command (go ... or fuzzrun ..., arguments only
+words, flags, quotes, $NAME and matrix.*/inputs.* expressions: no | || && ; & !
+$( ) backticks, redirection, braces, second line, set, trap, exit, if); the
+effective shell (step, else job defaults.run.shell, else workflow
+defaults.run.shell) is the default, bash, sh, or has -e; neither the step nor
+its job has continue-on-error other than false or an if: that never runs it (the
+step's if: may not be failure() or cancelled()). "if: always()" is fine: a
+failed step still fails its job. A tee + PIPESTATUS form is refused too.
 
 Exit status: 0 everything covered (or no targets), 1 gaps, a blanket
-continue-on-error or a tolerant fuzz step, 2 nothing could be read (no go.mod, no workflows, a parse error,
+continue-on-error or a not-strict fuzz step, 2 nothing could be read (no go.mod, no workflows, a parse error,
 or every target uncertain because no step fuzzing it could be read).`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

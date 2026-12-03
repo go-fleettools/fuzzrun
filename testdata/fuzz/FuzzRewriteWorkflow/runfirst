@@ -1,0 +1,2 @@
+go test fuzz v1
+string("jobs:\n  a:\n    steps:\n      - run: fuzzrun run --time 1m || true\n        name: n\n        continue-on-error: true\n")

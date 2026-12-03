@@ -23,14 +23,31 @@ const fuzzrunVersion = "v0.10.0"
 // meant the deadline flake; afterwards it hid exactly what the lane exists to
 // find, and a nightly that found a crasher finished green (go-authn/scim
 // FuzzFoldKey, 2026-12-03; fuzzrun#23). `fuzzrun audit` now refuses that form.
-const fuzzStepText = `      # fuzzrun exits 0 for a pass or the benign deadline, 1 for a CRASH or a
+const fuzzComment = `      # fuzzrun exits 0 for a pass or the benign deadline, 1 for a CRASH or a
       # failure, 2 when the run could not be made: any non-zero exit is red, and the
-      # crasher input is uploaded below. Do NOT tolerate exit 1 here (a shell
-      # status test, "|| true", continue-on-error): that is a lane that cannot
-      # report a crasher. fuzzrun audit refuses it.
-      - name: fuzz every target (found by parsing, not listed)
-        run: go run github.com/go-fleettools/fuzzrun@` + fuzzrunVersion + ` run --time 3m --jobs 2 --parallel 2 --logs fuzz-logs
+      # crasher input is uploaded below. The run: is ONE command, with no shell
+      # around it (no "|| true", no status test, no continue-on-error): anything
+      # else can lose the crasher. fuzzrun audit refuses it.
 `
+
+const fuzzStepName = "fuzz every target (found by parsing, not listed)"
+
+const fuzzStepText = fuzzComment + `      - name: ` + fuzzStepName + `
+        run: ` + strictLine + `
+`
+
+// reindent moves a block written at 6 spaces to indent spaces.
+func reindent(s string, indent int) string {
+	var sb strings.Builder
+	for _, l := range strings.SplitAfter(s, "\n") {
+		if l == "" {
+			continue
+		}
+		sb.WriteString(strings.Repeat(" ", indent))
+		sb.WriteString(strings.TrimPrefix(l, "      "))
+	}
+	return sb.String()
+}
 
 const oldComment = `# Steps are continue-on-error so the benign deadline flake never reds this workflow;
 # any real crasher is printed in the log and its input is uploaded as an artifact
@@ -68,6 +85,8 @@ const freshWorkflow = `name: fuzz
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   fuzz:
     strategy:
@@ -79,6 +98,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with: { persist-credentials: false }
       - uses: actions/setup-go@v7
         with: { go-version: '1.27.4' }
 ` + fuzzStepText + `      - name: upload any fuzz-discovered corpus
@@ -113,18 +133,137 @@ func stepField(st *yaml.Node, key string) string {
 
 func isGoTestFuzz(st *yaml.Node) bool { return goTestFuzzRun.MatchString(stepField(st, "run")) }
 
-// isTolerantFuzzrun: a step already running `fuzzrun run` in a form that lets
-// exit 1 pass, which the strict step replaces.
-func isTolerantFuzzrun(st *yaml.Node) bool {
+// notStrictStep: a step that fuzzes in a form the audit refuses at step level
+// (the same predicates as toleranceFindings, so the rewrite and the audit agree).
+func notStrictStep(st *yaml.Node) bool {
 	run := stepField(st, "run")
-	if _, fz, _ := scanRun(run); !fz {
+	if run == "" || !isFuzzRun(run) {
 		return false
 	}
-	return len(runFindings(run, stepField(st, "shell") == "bash")) > 0
+	if commandProblem(run) != "" || shellProblem(stepField(st, "shell")) != "" {
+		return true
+	}
+	_, coe := mapGet(st, "continue-on-error")
+	_, iff := mapGet(st, "if")
+	return coeTolerant(coe) || stepIfBad(iff)
 }
 
 // needsRewrite: a step the rewrite replaces by the strict fuzzrun step.
-func needsRewrite(st *yaml.Node) bool { return isGoTestFuzz(st) || isTolerantFuzzrun(st) }
+func needsRewrite(st *yaml.Node) bool {
+	if isGoTestFuzz(st) {
+		return true
+	}
+	if !notStrictStep(st) {
+		return false
+	}
+	_, err := carriedArgs(stepField(st, "run"))
+	return !errors.Is(err, errNoFuzzrun)
+}
+
+// carriedArgs returns the arguments the step passes to `fuzzrun run`, to keep
+// them in the strict command. A step that passes anything but plain words
+// cannot be rewritten without changing what it runs: an error, not a guess.
+func carriedArgs(run string) ([]string, error) {
+	script := strings.ReplaceAll(run, "\\\n", " ")
+	for _, line := range strings.Split(script, "\n") {
+		for _, seg := range cmdSep.Split(strings.TrimSpace(line), -1) {
+			ws, ok := fuzzrunArgs(seg)
+			if !ok {
+				continue
+			}
+			if strings.Contains(seg, "$(") || strings.Contains(seg, "`") {
+				return nil, errors.New("the fuzzrun step passes a command substitution, which the rewrite cannot carry into the strict command: edit it by hand")
+			}
+			for _, w := range ws {
+				if !plainArg.MatchString(w) {
+					return nil, fmt.Errorf("the fuzzrun step passes %q, which the rewrite cannot carry into the strict command: edit it by hand", w)
+				}
+			}
+			return ws, nil
+		}
+	}
+	return nil, errNoFuzzrun
+}
+
+// errNoFuzzrun: the step is not a `fuzzrun run` call. The rewrite leaves such a
+// step as it is (a gotip lane, a script) and the audit keeps refusing it.
+var errNoFuzzrun = errors.New("a fuzz step is not strict and is not a fuzzrun run or per-target go test -fuzz step the rewrite understands: edit it by hand")
+
+var plainArg = regexp.MustCompile(`^[A-Za-z0-9_./:=@%+,*^-]+$`)
+
+// rebuildStep writes the step st (block mapping at lines[st.Line-1:end]) again
+// with `run:` replaced by cmd, keeping every other key (name, id, env,
+// working-directory, with, ...) and dropping the keys that can mask the exit
+// status: shell, continue-on-error, and an if: that never runs it.
+func rebuildStep(lines []string, st *yaml.Node, end int, cmd string, rename bool) (string, error) {
+	if st.Kind != yaml.MappingNode || st.Style&yaml.FlowStyle != 0 || len(st.Content) == 0 {
+		return "", fmt.Errorf("line %d: a step in flow style cannot be rewritten: edit it by hand", st.Line)
+	}
+	first := lines[st.Line-1]
+	trim := strings.TrimLeft(first, " ")
+	if !strings.HasPrefix(trim, "- ") || st.Content[0].Line != st.Line {
+		return "", fmt.Errorf("line %d: the step does not start with `- key:`: edit it by hand", st.Line)
+	}
+	indent := len(first) - len(trim)
+	kpad := strings.Repeat(" ", st.Content[0].Column-1)
+	var chunks [][]string
+	if _, nm := mapGet(st, "name"); rename && nm == nil {
+		chunks = append(chunks, []string{kpad + "name: " + fuzzStepName + "\n"})
+	}
+	for i := 0; i+1 < len(st.Content); i += 2 {
+		k := st.Content[i]
+		s, e := k.Line-1, end
+		if i+2 < len(st.Content) {
+			e = st.Content[i+2].Line - 1
+		}
+		if s < st.Line-1 || e <= s || e > end {
+			return "", fmt.Errorf("line %d: the step's layout cannot be rewritten: edit it by hand", st.Line)
+		}
+		switch {
+		case k.Value == "run" || k.Value == "shell" || k.Value == "continue-on-error":
+		case k.Value == "if" && stepIfBad(resolve(st.Content[i+1])):
+		case k.Value == "name" && rename:
+			chunks = append(chunks, []string{kpad + "name: " + fuzzStepName + "\n"})
+		default:
+			chunks = append(chunks, lines[s:e])
+		}
+	}
+	if strings.Contains(cmd, ": ") || strings.Contains(cmd, " #") || strings.HasSuffix(cmd, ":") {
+		chunks = append(chunks, []string{kpad + "run: |\n", kpad + "  " + cmd + "\n"})
+	} else {
+		chunks = append(chunks, []string{kpad + "run: " + cmd + "\n"})
+	}
+	var sb strings.Builder
+	for ci, c := range chunks {
+		for li, l := range c {
+			if ci == 0 && li == 0 {
+				l = strings.Repeat(" ", indent) + "- " + strings.TrimLeft(strings.TrimPrefix(strings.TrimLeft(l, " "), "- "), " ")
+			}
+			sb.WriteString(l)
+			if !strings.HasSuffix(l, "\n") {
+				sb.WriteByte('\n')
+			}
+		}
+	}
+	return sb.String(), nil
+}
+
+// strictCommand is the run: that replaces step st.
+func strictCommand(st *yaml.Node) (string, error) {
+	run := stepField(st, "run")
+	if isGoTestFuzz(st) {
+		return strictLine, nil
+	}
+	args, err := carriedArgs(run)
+	if err != nil {
+		return "", err
+	}
+	cmd := strings.TrimSpace("go run github.com/go-fleettools/fuzzrun@" + fuzzrunVersion + " run " + strings.Join(args, " "))
+	if why := commandProblem(cmd); why != "" {
+		return "", errors.New(why)
+	}
+	return cmd, nil
+}
 
 // rewriteWorkflow turns every job of src that fuzzes with one `go test -fuzz`
 // step per target into the fuzzrun form. It returns the new text and the number
@@ -154,7 +293,7 @@ func rewriteWorkflow(src string) (string, int, error) {
 		text string
 	}
 	edits := map[int]edit{}
-	replaced := 0
+	replaced, lastEnd := 0, 0
 	for ji := 0; ji+1 < len(jobs.Content); ji += 2 {
 		job := jobs.Content[ji+1]
 		jobEnd := len(lines)
@@ -198,13 +337,35 @@ func rewriteWorkflow(src string) (string, int, error) {
 		for _, b := range bs {
 			switch {
 			case needsRewrite(b.node):
+				// an empty or backwards range, or one overlapping the previous edit,
+				// would never advance the emit loop below: refuse it (exit 2).
+				if b.end <= b.start || b.start < lastEnd {
+					return "", 0, fmt.Errorf("line %d: the step's layout cannot be rewritten (a flow-style or one-line steps list?): edit it by hand", b.node.Line)
+				}
 				replaced++
 				txt := ""
-				if !inserted {
-					txt, inserted = fuzzStepText, true
+				if !inserted || !isGoTestFuzz(b.node) {
+					cmd, err := strictCommand(b.node)
+					if err != nil {
+						return "", 0, fmt.Errorf("line %d: %w", b.node.Line, err)
+					}
+					body, err := rebuildStep(lines, b.node, b.end, cmd, isGoTestFuzz(b.node))
+					if err != nil {
+						return "", 0, err
+					}
+					txt = body
+					if !inserted {
+						txt = reindent(fuzzComment, len(lines[b.start])-len(strings.TrimLeft(lines[b.start], " "))) + body
+					}
+					inserted = true
 				}
 				edits[b.start] = edit{b.end, txt}
+				lastEnd = b.end
 			case !haveLogs && stepField(b.node, "name") == "upload any fuzz-discovered corpus":
+				if b.end <= b.start || b.start < lastEnd {
+					return "", 0, fmt.Errorf("line %d: the step's layout cannot be rewritten: edit it by hand", b.node.Line)
+				}
+				lastEnd = b.end
 				block := strings.Join(lines[b.start:b.end], "")
 				logs := strings.NewReplacer(
 					"upload any fuzz-discovered corpus", "upload the per-target logs",
@@ -226,6 +387,9 @@ func rewriteWorkflow(src string) (string, int, error) {
 	var sb strings.Builder
 	for i := 0; i < len(lines); {
 		if e, ok := edits[i]; ok {
+			if e.end <= i {
+				return "", 0, fmt.Errorf("line %d: internal error, an edit that does not advance", i+1)
+			}
 			sb.WriteString(e.text)
 			i = e.end
 			continue
@@ -235,6 +399,11 @@ func rewriteWorkflow(src string) (string, int, error) {
 	}
 	res := strings.Replace(sb.String(), oldComment, newComment, 1)
 	res = strings.Replace(res, tolerantComment, strictNote, 1)
+	// never hand back a file that does not parse
+	var check yaml.Node
+	if err := yaml.Unmarshal([]byte(res), &check); err != nil {
+		return "", 0, fmt.Errorf("the rewritten workflow does not parse (%v): edit the file by hand", err)
+	}
 	return res, replaced, nil
 }
 
@@ -291,9 +460,15 @@ Exit status: 0 changed (or would change), 1 nothing to change, 2 could not.`,
 					return &exitError{code: 1}
 				}
 				fmt.Fprintf(out, "rewrite %s: %d steps replaced by one fuzzrun step (%d targets)\n", path, n, len(ts))
+				for _, f := range mustFindings(res) {
+					fmt.Fprintf(out, "still NOT STRICT %s:%d: %s\n", path, f.line, f.msg)
+				}
 			}
 			if !write {
 				return nil
+			}
+			if err := refuseSymlinks(dir); err != nil {
+				return &exitError{2, err}
 			}
 			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				return &exitError{2, err}
@@ -307,4 +482,29 @@ Exit status: 0 changed (or would change), 1 nothing to change, 2 could not.`,
 	cmd.Flags().StringVar(&dir, "dir", ".", "module root")
 	cmd.Flags().BoolVar(&write, "write", false, "write the file (default: only say what would change)")
 	return cmd
+}
+
+func mustFindings(src string) []finding {
+	fs, _ := toleranceFindings([]byte(src))
+	return fs
+}
+
+// refuseSymlinks: --write follows no symlink on the way to fuzz.yml, so a
+// repository cannot make it write outside the module (fuzzrun#28 review).
+func refuseSymlinks(dir string) error {
+	p := dir
+	for _, part := range []string{".github", "workflows", "fuzz.yml"} {
+		p = filepath.Join(p, part)
+		fi, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s is a symbolic link: refusing to write through it", p)
+		}
+	}
+	return nil
 }

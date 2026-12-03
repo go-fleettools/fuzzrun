@@ -140,7 +140,7 @@ func TestAuditRegexpAndShape(t *testing.T) {
 		t.Fatalf("alternation: exit %d\n%s", code, out)
 	}
 	// fuzzrun anywhere in the script covers everything.
-	out, code = mk("|\n          set +e\n          go run github.com/go-fleettools/fuzzrun@v0.2.0 run --time 3m", "")
+	out, code = mk("go run github.com/go-fleettools/fuzzrun@v0.2.0 run --time 3m", "")
 	if code != 0 {
 		t.Fatalf("fuzzrun: exit %d\n%s", code, out)
 	}
@@ -335,7 +335,7 @@ func TestAuditUncertain(t *testing.T) {
 		return out, code
 	}
 	for name, run := range map[string]string{
-		"loop variable":  "          for f in FuzzA FuzzB; do go test -fuzz \"$f\" .; done\n",
+		"loop variable":  "          go test -fuzz \"$F\" .\n",
 		"make":           "          make fuzz\n",
 		"unknown matrix": "          go test -fuzz '${{ matrix.zz }}' .\n",
 	} {
@@ -347,8 +347,9 @@ func TestAuditUncertain(t *testing.T) {
 		}
 	}
 	// The boundary: one target read as covered, the other uncertain, is a
-	// partial answer and stays 0 -- the UNCERTAIN line names what is left.
-	if out, code := mk("          go test -fuzz '^FuzzA$' .\n          make fuzz\n"); code != 0 || !strings.Contains(out, "UNCERTAIN ./. FuzzB") || !strings.Contains(out, "1 uncertain") {
+	// partial answer -- the UNCERTAIN line names what is left. The two commands
+	// in one run: are also NOT STRICT, hence exit 1.
+	if out, code := mk("          go test -fuzz '^FuzzA$' .\n          make fuzz\n"); code != 1 || !strings.Contains(out, "NOT STRICT") || !strings.Contains(out, "UNCERTAIN ./. FuzzB") || !strings.Contains(out, "1 uncertain") {
 		t.Errorf("partly uncertain: exit %d\n%s", code, out)
 	}
 	// a readable step that covers one target leaves the other a GAP when nothing is uncertain.

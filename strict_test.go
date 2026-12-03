@@ -3,9 +3,9 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -25,79 +25,256 @@ func strictAudit(t *testing.T, wf string) (string, int) {
 
 const fz = "go run github.com/go-fleettools/fuzzrun@v0.10.0 run --time 3m"
 
-// Each shape is a way a fuzz step finishes green over a crasher. The audit must
-// refuse it, naming file:line of the construct.
-func TestAuditRefusesTolerantFuzzSteps(t *testing.T) {
-	step := func(extra, run string) string {
-		return strictHead + "    steps:\n      - name: fuzz\n" + extra + "        run: |\n" + run
+// stepWF is a one-step workflow: extra are step keys, script the run: lines.
+func stepWF(extra, script string) string {
+	body := ""
+	for _, l := range strings.Split(strings.TrimRight(script, "\n"), "\n") {
+		body += "          " + l + "\n"
 	}
-	for _, c := range []struct {
-		name, wf, line string // line: the file:line the finding must carry
-	}{
-		{"status -ge 2 (the go-simd/floats#66 form)", step("", "          set +e\n          "+fz+"\n          status=$?\n          if [ \"$status\" -ge 2 ]; then\n            exit \"$status\"\n          fi\n"), "fuzz.yml:11"},
-		{"status -gt 1", step("", "          "+fz+"\n          rc=$?\n          [ $rc -gt 1 ] && exit $rc\n          exit 0\n"), "fuzz.yml:"},
-		{"|| true", step("", "          "+fz+" || true\n"), "fuzz.yml:8"},
-		{"|| :", step("", "          "+fz+" || :\n"), "fuzz.yml:8"},
-		{"|| exit 0", step("", "          "+fz+" || exit 0\n"), "fuzz.yml:8"},
-		{"|| echo", step("", "          "+fz+" || echo crasher found\n"), "fuzz.yml:8"},
-		{"; true", step("", "          "+fz+"; true\n"), "fuzz.yml:8"},
-		{"trailing exit 0", step("", "          "+fz+"\n          exit 0\n"), "fuzz.yml:9"},
-		{"set +e, no status test", step("", "          set +e\n          "+fz+"\n          echo done\n"), "fuzz.yml:8"},
-		{"pipe without pipefail", step("", "          "+fz+" | tee fuzz.log\n"), "fuzz.yml:8"},
-		{"continue-on-error: true", step("        continue-on-error: true\n", "          "+fz+"\n"), "fuzz.yml:7"},
-		{"continue-on-error: expression", step("        continue-on-error: ${{ matrix.experimental }}\n", "          "+fz+"\n"), "fuzz.yml:7"},
-		{"job continue-on-error", strictHead + "    continue-on-error: true\n    steps:\n      - run: " + fz + "\n", "fuzz.yml:5"},
-		{"step that never runs", step("        if: false\n", "          "+fz+"\n"), "fuzz.yml:7"},
-		{"go test -fuzz with || true", strictHead + "    steps:\n      - run: go test -run '^$' -fuzz FuzzA -fuzztime 1m . || true\n", "fuzz.yml:6"},
+	return strictHead + "    steps:\n      - name: fuzz\n" + extra + "        run: |\n" + body
+}
+
+// Each shape is a way a fuzz step finishes green over a crasher (the first
+// group: fuzzrun#23; the second and third: the fuzzrun#28 reviews). The audit
+// must refuse every one, and say which line to write instead.
+func TestAuditRefusesNonStrictFuzzSteps(t *testing.T) {
+	for _, c := range []struct{ name, extra, script string }{
+		{"status -ge 2 (the go-simd/floats#66 form)", "", "set +e\n" + fz + "\nstatus=$?\nif [ \"$status\" -ge 2 ]; then\n  exit \"$status\"\nfi"},
+		{"status -gt 1", "", fz + "\nrc=$?\n[ $rc -gt 1 ] && exit $rc\nexit 0"},
+		{"status -lt 2", "", "set +e\n" + fz + "\nstatus=$?\nif [ \"$status\" -lt 2 ]; then exit 0; fi\nexit \"$status\""},
+		{"|| true", "", fz + " || true"},
+		{"|| :", "", fz + " || :"},
+		{"|| exit 0", "", fz + " || exit 0"},
+		{"|| echo", "", fz + " || echo crasher found"},
+		{"; true", "", fz + "; true"},
+		{"trailing exit 0", "", fz + "\nexit 0"},
+		{"set +e, nothing tests the status", "", "set +e\n" + fz + "\necho done"},
+		{"pipe", "", fz + " | tee fuzz.log"},
+		{"pipe with PIPESTATUS", "", fz + " | tee fuzz.log\nexit \"${PIPESTATUS[0]}\""},
+		{"go-fft/fft ci.yml:136", "", "go test -run '^$' -fuzz '^FuzzPublicAPIScalar$' -fuzztime 30s . || test \"$(go env GOARCH)\" != amd64"},
+		{"|| rc=$?", "", fz + " || rc=$?"},
+		{"|| { ...; }", "", fz + " || { echo failed; }"},
+		{"|| { true; }", "", fz + " || { true; }"},
+		{"|| /bin/true", "", fz + " || /bin/true"},
+		{"fuzz in $( )", "", "out=$(" + fz + " || true)"},
+		{"echo $( )", "", "echo \"$(" + fz + ")\""},
+		{"if ! fuzz", "", "if ! " + fz + "; then echo ::warning::; fi"},
+		{"if fuzz; then", "", "if " + fz + "; then echo ok; fi"},
+		{"! fuzz", "", "! " + fz},
+		{"background and wait", "", fz + " &\nwait"},
+		{"trap exit 0", "", "trap 'exit 0' EXIT\n" + fz},
+		{"&& echo then more lines", "", fz + " && echo ok\necho done"},
+		{"function then || true", "", "f() { " + fz + "; }\nf || true"},
+		{"case $?", "", fz + "\ncase $? in 0|1) exit 0;; esac"},
+		{"set -euo pipefail then set +e", "", "set -euo pipefail\nset +e\n" + fz + "\necho done"},
+		{"set +eu", "", "set +eu\n" + fz + "\necho done"},
+		{"set +o errexit", "", "set +o errexit\n" + fz + "\necho done"},
+		{"set +o pipefail", "", "set +o pipefail\n" + fz + " | tee log"},
+		{"two commands", "", "go vet ./...\n" + fz},
+		{"env wrapper", "", "env FOO=1 " + fz},
+		{"redirection", "", fz + " > fuzz.log"},
+		{"expression other than matrix/inputs", "", fz + " --logs ${{ github.event.head_commit.message }}"},
+		{"go test -exec wrapper", "", "go test -exec 'sh -c true' -fuzz FuzzA ."},
+		{"command not go or fuzzrun", "", "make fuzz-fuzzrun-run"},
+		{"shell: bash {0}", "        shell: bash {0}\n", fz},
+		{"shell: sh {0}", "        shell: sh {0}\n", fz},
+		{"shell: pwsh", "        shell: pwsh\n", fz},
+		{"shell: bash +e", "        shell: bash +e -o pipefail {0}\n", fz},
+		{"continue-on-error: true", "        continue-on-error: true\n", fz},
+		{"continue-on-error: expression", "        continue-on-error: ${{ matrix.experimental }}\n", fz},
+		{"step if: false", "        if: false\n", fz},
+		{"step if: failure()", "        if: failure()\n", fz},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			out, code := strictAudit(t, c.wf)
-			if code != 1 || !strings.Contains(out, "TOLERANT") || !strings.Contains(out, c.line) {
-				t.Fatalf("exit %d, want 1 with TOLERANT at %s:\n%s", code, c.line, out)
+			out, code := strictAudit(t, stepWF(c.extra, c.script))
+			if code != 1 || !strings.Contains(out, "NOT STRICT .github/workflows/fuzz.yml:") {
+				t.Fatalf("exit %d, want 1 with NOT STRICT:\n%s", code, out)
 			}
-			if !strings.Contains(out, " tolerant") {
+			if !strings.Contains(out, " not strict") {
 				t.Errorf("summary does not count it:\n%s", out)
 			}
 		})
 	}
 }
 
-// Controls: strict shapes, and `if: always()`, which cannot mask a failure.
-func TestAuditAcceptsStrictFuzzSteps(t *testing.T) {
-	step := func(extra, run string) string {
-		return strictHead + "    steps:\n      - name: fuzz\n" + extra + "        run: |\n" + run
+// Findings name the line of the construct, and the run: to write.
+func TestAuditNamesLineAndStrictRun(t *testing.T) {
+	out, _ := strictAudit(t, stepWF("", fz+" || true"))
+	if !strings.Contains(out, "fuzz.yml:7: job fuzz: ") || !strings.Contains(out, "write exactly `run: "+strictLine+"`") {
+		t.Fatalf("%s", out)
 	}
+	out, _ = strictAudit(t, stepWF("        continue-on-error: true\n", fz))
+	if !strings.Contains(out, "fuzz.yml:7: job fuzz: continue-on-error") {
+		t.Fatalf("%s", out)
+	}
+}
+
+// Level-inherited shells and job-level keys.
+func TestAuditRefusesInheritedShapes(t *testing.T) {
+	step := "    steps:\n      - run: " + fz + "\n"
 	for name, wf := range map[string]string{
-		"plain":                     step("", "          "+fz+"\n"),
-		"if: always() on a step":    step("        if: always()\n", "          "+fz+"\n"),
-		"continue-on-error: false":  step("        continue-on-error: false\n", "          "+fz+"\n"),
-		"set +e, status propagated": step("", "          set +e\n          "+fz+"\n          status=$?\n          echo done\n          exit \"$status\"\n"),
-		"|| on another command":     step("", "          go vet ./... || true\n          "+fz+"\n"),
-		"pipe with shell: bash":     step("        shell: bash\n", "          "+fz+" | tee fuzz.log\n"),
-		"pipe with pipefail":        step("", "          set -o pipefail\n          "+fz+" | tee fuzz.log\n"),
-		"-ne 0":                     step("", "          set +e\n          "+fz+"\n          s=$?\n          if [ \"$s\" -ne 0 ]; then exit \"$s\"; fi\n"),
-		"upload step always":        step("", "          "+fz+"\n") + "      - uses: actions/upload-artifact@v7\n        if: always()\n        continue-on-error: true\n",
+		"job defaults shell bash {0}":      "on: push\njobs:\n  fuzz:\n    runs-on: x\n    defaults:\n      run:\n        shell: bash {0}\n" + step,
+		"workflow defaults shell bash {0}": "on: push\ndefaults:\n  run:\n    shell: bash {0}\njobs:\n  fuzz:\n    runs-on: x\n" + step,
+		"workflow defaults shell pwsh":     "on: push\ndefaults:\n  run:\n    shell: pwsh\njobs:\n  fuzz:\n    runs-on: x\n" + step,
+		"job continue-on-error":            strictHead + "    continue-on-error: true\n" + step,
+		"job if: false":                    strictHead + "    if: false\n" + step,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if out, code := strictAudit(t, wf); code != 1 || !strings.Contains(out, "NOT STRICT") {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+		})
+	}
+}
+
+// Controls: strict shapes pass, and `if: always()`, which cannot mask a failure.
+func TestAuditAcceptsStrictFuzzSteps(t *testing.T) {
+	for name, wf := range map[string]string{
+		"plain":                     stepWF("", fz),
+		"if: always() on a step":    stepWF("        if: always()\n", fz),
+		"if: a matrix test":         stepWF("        if: matrix.arch == 'amd64'\n", fz),
+		"continue-on-error: false":  stepWF("        continue-on-error: false\n", fz),
+		"shell: bash":               stepWF("        shell: bash\n", fz),
+		"shell: sh":                 stepWF("        shell: sh\n", fz),
+		"shell: bash -e {0}":        stepWF("        shell: bash -e {0}\n", fz),
+		"shell: bash -eo pipefail":  stepWF("        shell: bash -eo pipefail {0}\n", fz),
+		"env and working-directory": stepWF("        working-directory: sub\n        env:\n          GOFLAGS: -v\n", fz),
+		"matrix and inputs args":    stepWF("", fz+" --jobs ${{ matrix.jobs }} --package ${{ inputs.pkg }}"),
+		"go test -fuzz":             stepWF("", "go test -run '^$' -fuzz '^FuzzA$' -fuzztime 1m ./..."),
+		"go tool fuzzrun":           stepWF("", "go -C tools tool fuzzrun run --time 3m"),
+		"env assignment first":      stepWF("", "GOMEMLIMIT=2GiB "+fz),
+		"gotip":                     stepWF("", "gotip test -run '^$' -fuzz '^FuzzA$' -fuzztime 1m ./..."),
+		"a comment and blank lines": stepWF("", "# the nightly\n\n"+fz+"  # three minutes"),
+		"continued command":         stepWF("", "go run github.com/go-fleettools/fuzzrun@v0.10.0 \\\n  run --time 3m"),
+		"workflow defaults bash":    "on: push\ndefaults:\n  run:\n    shell: bash\njobs:\n  fuzz:\n    runs-on: x\n    steps:\n      - run: " + fz + "\n",
+		"job defaults bash -e {0}":  "on: push\njobs:\n  fuzz:\n    runs-on: x\n    defaults:\n      run:\n        shell: bash -e {0}\n    steps:\n      - run: " + fz + "\n",
+		"non-fuzz steps may mask":   stepWF("", fz) + "      - run: go vet ./... || true\n        continue-on-error: true\n      - uses: actions/upload-artifact@v7\n        if: always()\n        continue-on-error: true\n",
+		"generated workflow":        freshWorkflow,
+		"lz4-style go test steps": strictHead + "    steps:\n      - name: fuzz a\n        working-directory: lz4\n        run: go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 30s .\n" +
+			"      - name: fuzz b\n        run: go test -run '^$' -fuzz '^FuzzEncode$' -fuzztime 30s ./x\n",
+		"pinned v0.8.0 with --package": strictHead + "    steps:\n      - run: go run github.com/go-fleettools/fuzzrun@v0.8.0 run --package ./x --time 1m\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, code := strictAudit(t, wf)
-			if code != 0 || strings.Contains(out, "TOLERANT") {
-				t.Fatalf("exit %d, want 0 and no TOLERANT:\n%s", code, out)
+			// only the strict gate is under test: a GAP or UNCERTAIN about the
+			// target is another finding of the audit.
+			if strings.Contains(out, "NOT STRICT") {
+				t.Fatalf("exit %d, want no NOT STRICT:\n%s", code, out)
 			}
 		})
 	}
 }
 
 // The real artefact: go-simd/floats#66's workflow, the one fuzzrun itself wrote
-// for months, carries `set +e` / `-ge 2` and is refused, at the line of the test.
+// for months, carries `set +e` / `-ge 2` and is refused.
 func TestAuditRefusesFloatsNew(t *testing.T) {
 	out, _, code := execute(t, "audit", "--dir", subjNew)
-	if code != 1 || !strings.Contains(out, "TOLERANT .github/workflows/fuzz.yml:46") {
+	if code != 1 || !strings.Contains(out, "NOT STRICT .github/workflows/fuzz.yml:") {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 }
 
+// The edges of the classifiers, asserted on both sides of each guard.
+func TestToleranceFindingsEdges(t *testing.T) {
+	for _, src := range []string{"", "   \n", "name: x\n", "jobs: [a]\n", "jobs:\n  a: 1\n", "jobs:\n  a:\n    steps: x\n", "jobs:\n  a:\n    steps:\n      - uses: x\n      - run: [a]\n"} {
+		if fs, err := toleranceFindings([]byte(src)); err != nil || len(fs) != 0 {
+			t.Errorf("%q: %v %v, want nothing", src, fs, err)
+		}
+	}
+	if _, err := toleranceFindings([]byte("a: [")); err == nil {
+		t.Error("a malformed file must be an error, not an empty answer")
+	}
+	var n yaml.Node
+	if err := yaml.Unmarshal([]byte("[run, 'x || true']"), &n); err != nil {
+		t.Fatal(err)
+	}
+	if k, v := mapGet(n.Content[0], "run"); k != nil || v != nil {
+		t.Errorf("mapGet read a sequence as a mapping: %v %v", k, v)
+	}
+	if k, v := mapGet(nil, "run"); k != nil || v != nil {
+		t.Error("mapGet(nil)")
+	}
+	if coeTolerant(nil) || ifNeverRuns(nil) || stepIfBad(nil) {
+		t.Error("an absent key is neither tolerant nor never-running")
+	}
+	val := func(s string) *yaml.Node {
+		var n yaml.Node
+		_ = yaml.Unmarshal([]byte("k: "+s+"\n"), &n)
+		_, v := mapGet(n.Content[0], "k")
+		return v
+	}
+	for v, want := range map[string]bool{"true": true, "false": false, "${{ false }}": false, "${{ matrix.x }}": true} {
+		if got := coeTolerant(val(v)); got != want {
+			t.Errorf("coeTolerant(%q) = %v, want %v", v, got, want)
+		}
+	}
+	for v, want := range map[string]bool{"false": true, "0": true, "null": true, "true": false, "always()": false, "failure()": true, "${{ failure() }}": true, "cancelled()": true, "success() && x": false} {
+		if got := stepIfBad(val(v)); got != want {
+			t.Errorf("stepIfBad(%q) = %v, want %v", v, got, want)
+		}
+	}
+	if ifNeverRuns(val("failure()")) {
+		t.Error("failure() runs sometimes: ifNeverRuns is for literal falsehoods")
+	}
+	if !ifNeverRuns(val(`"''"`)) || ifNeverRuns(val("x")) || ifNeverRuns(val("''")) {
+		t.Error("ifNeverRuns: the expression '' never runs, x may, an empty if: always runs")
+	}
+}
+
+func TestCommandAndShellProblem(t *testing.T) {
+	for cmd, bad := range map[string]bool{
+		fz:                                 false,
+		"fuzzrun run --time 3m":            false,
+		"$HOME/go/bin/fuzzrun run":         false,
+		"go test -fuzz F .":                false,
+		"go test -fuzz 'F|G' .":            false, // a quoted | is a word
+		"go test -fuzz \"F\" .":            false,
+		"go test -fuzz F . # why":          false,
+		"go test -fuzz F $PKG":             false,
+		"go test -fuzz F $":                true,
+		"go test -fuzz F $(echo .)":        true,
+		"go test -fuzz \"$(echo F)\" .":    true,
+		"go test -fuzz \"`echo F`\" .":     true,
+		"go test -fuzz \"a\\\"b\" .":       false,
+		"go test -fuzz 'F .":               true,
+		"go test -fuzz \"F .":              true,
+		"go test -fuzz F . 2>&1":           true,
+		"go test -fuzz F . ; true":         true,
+		"go test -fuzz F . \\ ":            true,
+		"go test -fuzz F${X} .":            true,
+		"go test -fuzz ${{ matrix.f }} .":  false,
+		"go test -fuzz ${{ secrets.f }} .": true,
+		"go test -toolexec=x -fuzz F .":    true,
+		"go test --exec x -fuzz F .":       true,
+		"go test -fuzzexec -fuzz F .":      false,
+		"":                                 true,
+	} {
+		if got := commandProblem(cmd) != ""; got != bad {
+			t.Errorf("commandProblem(%q) = %q, want problem=%v", cmd, commandProblem(cmd), bad)
+		}
+	}
+	for sh, bad := range map[string]bool{
+		"": false, "  ": false, "bash": false, "sh": false, "/bin/bash": false, "bash -e {0}": false, "bash -eo pipefail {0}": false,
+		"bash --noprofile --norc -eo pipefail {0}": false, "bash {0}": true, "sh {0}": true, "bash -o pipefail {0}": true,
+		"bash --norc {0}": true, "bash -e +e {0}": true, "pwsh": true, "python {0}": true, "cmd": true, "zsh -e {0}": true,
+	} {
+		if got := shellProblem(sh) != ""; got != bad {
+			t.Errorf("shellProblem(%q) = %q, want problem=%v", sh, shellProblem(sh), bad)
+		}
+	}
+	if lines, first := logicalLines("a \\\n b \\\n c\nd\\"); len(lines) != 2 || lines[0] != "a  b  c" || first[1] != 3 || lines[1] != "d\\" {
+		t.Errorf("logicalLines: %q %v", lines, first)
+	}
+	if stripComment("a # b") != "a" || stripComment("a#b") != "a#b" || stripComment("  x ") != "x" {
+		t.Error("stripComment")
+	}
+	if isFuzzRun("go vet ./...") || !isFuzzRun("fuzzrun run") || !isFuzzRun("x=$(fuzzrun@v1 run)") || !isFuzzRun("go test -fuzz=F .") || isFuzzRun("go test -fuzztime 1s .") || isFuzzRun("fuzzrun audit") {
+		t.Error("isFuzzRun")
+	}
+}
+
 // FuzzToleranceFindings: a workflow is untrusted text; the detector must not
-// panic, and every finding must point inside the file.
+// panic and every finding points at a line of the file.
 func FuzzToleranceFindings(f *testing.F) {
 	if b, err := os.ReadFile("testdata/audit/floats-new/.github/workflows/fuzz.yml"); err == nil {
 		f.Add(b)
@@ -110,57 +287,32 @@ func FuzzToleranceFindings(f *testing.F) {
 		if err != nil {
 			return
 		}
-		n := strings.Count(string(b), "\n") + 2
 		for _, x := range fs {
-			if x.line < 1 || x.line > n+len(b) {
-				t.Fatalf("line %d outside a %d-line file", x.line, n)
+			if x.line < 1 || x.line > strings.Count(string(b), "\n")+1 {
+				t.Fatalf("line %d outside the file", x.line)
 			}
 		}
 	})
 }
 
-// The edges of the detector, asserted on both sides of each guard.
-func TestToleranceFindingsEdges(t *testing.T) {
-	for _, src := range []string{"", "   \n", "name: x\n", "jobs: [a]\n", "jobs:\n  a: 1\n", "jobs:\n  a:\n    steps: x\n", "jobs:\n  a:\n    steps:\n      - uses: x\n      - run: [a]\n"} {
-		if fs, err := toleranceFindings([]byte(src)); err != nil || len(fs) != 0 {
-			t.Errorf("%q: %v %v, want nothing", src, fs, err)
+// FuzzCommandAllowlist states the property the gate exists for: whatever the
+// command, if the audit accepts it, appending a construct that swallows the
+// exit status makes it refuse.
+func FuzzCommandAllowlist(f *testing.F) {
+	f.Add(fz)
+	f.Add("go test -run '^$' -fuzz F -fuzztime 1m .")
+	f.Add("fuzzrun run --time ${{ matrix.t }}")
+	f.Fuzz(func(t *testing.T, cmd string) {
+		// a trailing comment would swallow the mask: not a mask any more.
+		if commandProblem(cmd) != "" || strings.Contains(cmd, "#") {
+			return
 		}
-	}
-	if _, err := toleranceFindings([]byte("a: [")); err == nil {
-		t.Error("a malformed file must be an error, not an empty answer")
-	}
-	// a sequence is not a mapping: its elements are not key/value pairs.
-	var n yaml.Node
-	if err := yaml.Unmarshal([]byte("[run, 'x || true']"), &n); err != nil {
-		t.Fatal(err)
-	}
-	if k, v := mapGet(n.Content[0], "run"); k != nil || v != nil {
-		t.Errorf("mapGet read a sequence as a mapping: %v %v", k, v)
-	}
-	if k, v := mapGet(nil, "run"); k != nil || v != nil {
-		t.Error("mapGet(nil)")
-	}
-	if coeTolerant(nil) || ifNeverRuns(nil) {
-		t.Error("an absent key is neither tolerant nor never-running")
-	}
-	for v, want := range map[string]bool{"true": true, "false": false, "${{ false }}": false, "${{ matrix.x }}": true, "": false} {
-		var n yaml.Node
-		_ = yaml.Unmarshal([]byte("k: "+v+"\n"), &n)
-		if _, got := mapGet(n.Content[0], "k"); got != nil && coeTolerant(got) != want {
-			t.Errorf("coeTolerant(%q) = %v, want %v", v, coeTolerant(got), want)
+		for _, mask := range []string{" || true", "\ntrue", " ; true", " &", " | cat", " || exit 0", " && echo ok", "; exit 0", " || rc=$?", "\nexit 0"} {
+			if commandProblem(cmd+mask) == "" {
+				t.Fatalf("%q is accepted, and so is %q", cmd, cmd+mask)
+			}
 		}
-	}
-	// set +e with nothing after the last fuzz command is strict; with a step
-	// after it, it is not.
-	if fs := runFindings("set +e\n"+fz+"\n", false); len(fs) != 0 {
-		t.Errorf("set +e then the fuzz command last: %v", fs)
-	}
-	if fs := runFindings("set +e\n"+fz+"\n# done\n", false); len(fs) != 0 {
-		t.Errorf("a trailing comment is not a statement: %v", fs)
-	}
-	if fs := runFindings("set +e\n"+fz+"\necho done\n", false); len(fs) != 1 {
-		t.Errorf("set +e then echo: %v", fs)
-	}
+	})
 }
 
 // A step that does not run fuzzrun is never rewritten, whatever else it holds:
@@ -177,13 +329,16 @@ func TestRewriteLeavesNonFuzzStepsAlone(t *testing.T) {
 func TestGeneratedWorkflowIsStrict(t *testing.T) {
 	fs, err := toleranceFindings([]byte(freshWorkflow))
 	if err != nil || len(fs) != 0 {
-		t.Fatalf("freshWorkflow is tolerant: %v %v", fs, err)
+		t.Fatalf("freshWorkflow is not strict: %v %v", fs, err)
 	}
-	if strings.Contains(freshWorkflow, "set +e") || regexp.MustCompile(`-ge 2`).MatchString(freshWorkflow) {
+	if strings.Contains(freshWorkflow, "set +e") || strings.Contains(freshWorkflow, "-ge 2") {
 		t.Fatal("freshWorkflow still carries the tolerant step")
 	}
 	if !strings.Contains(freshWorkflow, "fuzzrun@"+fuzzrunVersion) || fuzzrunVersion < "v0.10.0" {
 		t.Fatalf("pin %s", fuzzrunVersion)
+	}
+	if !strings.Contains(freshWorkflow, "permissions:\n  contents: read\n") || !strings.Contains(freshWorkflow, "persist-credentials: false") {
+		t.Fatal("freshWorkflow must be least-privilege")
 	}
 }
 
@@ -196,12 +351,181 @@ func TestRewriteTolerantStepToStrict(t *testing.T) {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
 	if fs, _ := toleranceFindings([]byte(got)); len(fs) != 0 {
-		t.Fatalf("rewrite is still tolerant: %v\n%s", fs, got)
+		t.Fatalf("rewrite is still not strict: %v\n%s", fs, got)
 	}
 	if strings.Contains(got, "set +e") || strings.Contains(got, "tolerates fuzzrun's exit 1") {
 		t.Fatalf("tolerant text left:\n%s", got)
 	}
 	if again, n, _ := rewriteWorkflow(got); n != 0 || again != got {
 		t.Fatalf("not idempotent: n=%d", n)
+	}
+}
+
+// The reviewer's probe: steps indented 4 spaces (or 6, or 8), with env and
+// working-directory and flags the step already passed.
+func TestRewriteKeepsIndentationKeysAndFlags(t *testing.T) {
+	for _, pad := range []string{"  ", "    ", "      ", "        "} {
+		// pad is the indent of the dash: jobs at 0, job at 2, steps at 4 or more.
+		src := "on: push\njobs:\n  fuzz:\n    runs-on: x\n" +
+			"    steps:\n" +
+			strings.Repeat(" ", len(pad)+2) + "- uses: actions/checkout@v7\n" +
+			strings.Repeat(" ", len(pad)+2) + "- name: nightly\n" +
+			strings.Repeat(" ", len(pad)+4) + "id: fz\n" +
+			strings.Repeat(" ", len(pad)+4) + "working-directory: sub\n" +
+			strings.Repeat(" ", len(pad)+4) + "env:\n" +
+			strings.Repeat(" ", len(pad)+6) + "GOFLAGS: -v\n" +
+			strings.Repeat(" ", len(pad)+4) + "continue-on-error: true\n" +
+			strings.Repeat(" ", len(pad)+4) + "shell: bash {0}\n" +
+			strings.Repeat(" ", len(pad)+4) + "run: fuzzrun run --time 30m --package ./x || true\n" +
+			strings.Repeat(" ", len(pad)+2) + "- run: echo after\n"
+		got, n, err := rewriteWorkflow(src)
+		if err != nil || n != 1 {
+			t.Fatalf("pad %d: n=%d err=%v\n%s", len(pad), n, err, got)
+		}
+		var doc yaml.Node
+		if err := yaml.Unmarshal([]byte(got), &doc); err != nil {
+			t.Fatalf("pad %d does not parse: %v\n%s", len(pad), err, got)
+		}
+		for _, want := range []string{"id: fz", "working-directory: sub", "GOFLAGS: -v", "name: nightly", "run --time 30m --package ./x", "run: echo after", "uses: actions/checkout@v7"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("pad %d lost %q:\n%s", len(pad), want, got)
+			}
+		}
+		var code strings.Builder
+		for _, l := range strings.Split(got, "\n") {
+			if !strings.HasPrefix(strings.TrimSpace(l), "#") {
+				code.WriteString(l + "\n")
+			}
+		}
+		for _, gone := range []string{"|| true", "continue-on-error", "shell: bash {0}"} {
+			if strings.Contains(code.String(), gone) {
+				t.Errorf("pad %d kept %q:\n%s", len(pad), gone, got)
+			}
+		}
+		if fs, _ := toleranceFindings([]byte(got)); len(fs) != 0 {
+			t.Errorf("pad %d: still not strict: %v\n%s", len(pad), fs, got)
+		}
+	}
+}
+
+// A first key that is dropped (run first) keeps the dash on the next one.
+func TestRewriteRunFirstKey(t *testing.T) {
+	src := "jobs:\n  fuzz:\n    steps:\n      - run: fuzzrun run --time 1m || true\n        name: n\n"
+	got, n, err := rewriteWorkflow(src)
+	if err != nil || n != 1 || !strings.Contains(got, "      - name: n\n        run: go run github.com/go-fleettools/fuzzrun@"+fuzzrunVersion+" run --time 1m\n") {
+		t.Fatalf("n=%d err=%v\n%s", n, err, got)
+	}
+}
+
+func TestRewriteRefusesWhatItCannotCarry(t *testing.T) {
+	for name, src := range map[string]string{
+		"flow-style steps":   "jobs:\n  a:\n    steps: [{run: 'go test -fuzz FuzzA .'}, {run: 'go test -fuzz FuzzB .'}]\n",
+		"argument with $( )": "jobs:\n  a:\n    steps:\n      - run: fuzzrun run --time $(cat t) || true\n",
+		"argument quoted":    "jobs:\n  a:\n    steps:\n      - run: fuzzrun run --time '3 m' || true\n",
+		"no fuzzrun run":     "jobs:\n  a:\n    steps:\n      - run: fuzzrun audit && fuzzrun run x\n        continue-on-error: true\n",
+		"fuzz hidden":        "jobs:\n  a:\n    steps:\n      - run: x=$(fuzzrun run --time 1m || true)\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, n, err := rewriteWorkflow(src)
+			if name == "no fuzzrun run" {
+				// carried by its second segment: the audit decides, not the rewrite.
+				if err != nil || n != 1 {
+					t.Fatalf("n=%d err=%v\n%s", n, err, got)
+				}
+				return
+			}
+			if name == "fuzz hidden" {
+				// not a fuzzrun call the rewrite can find: left as it is, and the
+				// audit keeps refusing it.
+				if err != nil || n != 0 {
+					t.Fatalf("n=%d err=%v", n, err)
+				}
+				if fs, _ := toleranceFindings([]byte(src)); len(fs) == 0 {
+					t.Fatal("the audit must still refuse it")
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("want an error, got n=%d\n%s", n, got)
+			}
+		})
+	}
+}
+
+// FuzzRewriteWorkflow: whatever the file, the rewrite terminates (a step whose
+// range is empty used to loop forever and allocate without bound), and what it
+// returns parses.
+func FuzzRewriteWorkflow(f *testing.F) {
+	f.Add("jobs:\n  a:\n    steps: [{run: 'go test -fuzz FuzzA .'}, {run: 'go test -fuzz FuzzB .'}]\n")
+	f.Add("jobs:\n  a:\n    steps:\n      - run: fuzzrun run || true\n")
+	f.Add(readFileB("testdata/audit/floats-new/.github/workflows/fuzz.yml"))
+	f.Fuzz(func(t *testing.T, src string) {
+		done := make(chan struct{})
+		var res string
+		var n int
+		var err error
+		go func() {
+			defer close(done)
+			res, n, err = rewriteWorkflow(src)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("rewriteWorkflow does not terminate")
+		}
+		if err != nil || n == 0 {
+			return
+		}
+		var doc yaml.Node
+		if e := yaml.Unmarshal([]byte(res), &doc); e != nil {
+			t.Fatalf("rewrite returned a file that does not parse: %v", e)
+		}
+	})
+}
+
+func readFileB(p string) string {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// --write follows no symbolic link on the way to fuzz.yml.
+func TestWorkflowWriteRefusesSymlinks(t *testing.T) {
+	for _, link := range []string{".github", ".github/workflows", ".github/workflows/fuzz.yml"} {
+		d := t.TempDir()
+		outside := t.TempDir()
+		write(t, filepath.Join(d, "go.mod"), "module m\n")
+		write(t, filepath.Join(d, "a_test.go"), "package m\nimport \"testing\"\nfunc FuzzA(f *testing.F) {}\n")
+		src := "jobs:\n  a:\n    steps:\n      - run: go test -fuzz FuzzA .\n"
+		switch link {
+		case ".github":
+			write(t, filepath.Join(outside, "workflows/fuzz.yml"), src)
+		case ".github/workflows":
+			write(t, filepath.Join(outside, "fuzz.yml"), src)
+			if err := os.MkdirAll(filepath.Join(d, ".github"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			write(t, filepath.Join(outside, "fuzz.yml"), src)
+			if err := os.MkdirAll(filepath.Join(d, ".github/workflows"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		target := outside
+		if link == ".github/workflows/fuzz.yml" {
+			target = filepath.Join(outside, "fuzz.yml")
+		}
+		if err := os.Symlink(target, filepath.Join(d, link)); err != nil {
+			t.Skip("no symlinks here")
+		}
+		_, _, code := execute(t, "workflow", "--dir", d, "--write")
+		if code != 2 {
+			t.Errorf("%s: exit %d, want 2", link, code)
+		}
+		if got := readFile(t, filepath.Join(outside, map[bool]string{true: "fuzz.yml", false: "workflows/fuzz.yml"}[link != ".github"])); got != src {
+			t.Errorf("%s: wrote through the link:\n%s", link, got)
+		}
 	}
 }

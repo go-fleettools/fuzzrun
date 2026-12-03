@@ -94,7 +94,7 @@ func TestScan(t *testing.T) {
 		t.Errorf("exit %d\n%s", code, out)
 	}
 	out, _, code = execute(t, "scan", "--org", "o", "--base", srv.URL, "boom")
-	if code != 1 || !strings.Contains(out, "NOT READ HTTP 500") {
+	if code != 1 || !strings.Contains(out, "NOT READ fuzz.yml: HTTP 500") {
 		t.Errorf("exit %d\n%s", code, out)
 	}
 	_, _, code = execute(t, "scan", "--base", srv.URL, "x")

@@ -130,32 +130,42 @@ of `GAP`; they do not fail the audit — unless **every** target is uncertain.
 Then the audit decided nothing, and that is exit `2`, not the `0` it gave before
 v0.8.0: an answer not obtained is not a negative.
 
-⛔ **A fuzz step that tolerates exit 1 is refused.** fuzzrun's exit 1 is a crash
-or a failure; a step written so that it cannot go red on it finishes a nightly
-GREEN over a crasher (go-authn/scim `FuzzFoldKey`, 2026-12-03: the form
-`set +e` … `if [ "$status" -ge 2 ]` that `fuzzrun workflow` wrote until this
-release). `audit` prints a `TOLERANT file:line: why` line, counts it in the
-summary (`N tolerant`) and exits `1`, for a fuzz step (`fuzzrun run` or
-`go test -fuzz`) that has:
+⛔ **A fuzz step is strict or it is refused: an allowlist, not a list of masks.**
+fuzzrun's exit 1 is a crash or a failure; a step written so that it cannot go
+red on it finishes a nightly GREEN over a crasher (go-authn/scim `FuzzFoldKey`,
+2026-12-03: the `set +e` … `if [ "$status" -ge 2 ]` form that `fuzzrun workflow`
+wrote until v0.8.0). Shell has unboundedly many ways to swallow a status
+(`|| true`, `|| rc=$?`, `|| { …; }`, `$(… || true)`, `! cmd`, `cmd &`,
+`trap 'exit 0' EXIT`, `… || test "$(go env GOARCH)" != amd64`), so the gate
+fails closed. A step that runs `fuzzrun` or `go test -fuzz` is accepted only
+when ALL of these hold:
 
-- a status test letting 1 pass (`-ge 2`, `-gt 1`, `-eq 2`, `>= 2`);
-- `|| true`, `|| :`, `|| exit 0`, `|| echo …`, `; true`, or an `exit 0` after it;
-- `set +e` with no status test that fails on 1 (and the fuzz command not last);
-- the fuzz command piped (`| tee log`) without `pipefail` (`shell: bash` has it,
-  the default shell does not);
-- `continue-on-error` on the step or on its job, with any value but `false`
-  (an expression such as `${{ matrix.experimental }}` counts: it may be true);
-- an `if:` that is false, so the step never runs.
+1. its `run:` is **one simple command**, `go …`, `gotip …` or `fuzzrun …`
+   (leading `NAME=value` words are fine), whose arguments are words, flags,
+   quotes, `$NAME`, and `${{ matrix.* }}` / `${{ inputs.* }}`. No `|`, `||`, `&&`,
+   `;`, `&`, `!`, `$(`, backtick, redirection, `{`, `(`, `-exec`/`-toolexec`, no
+   second command or line (comments and a `\` continuation are fine). The
+   `fuzzrun … | tee log` + `PIPESTATUS` form is refused too: use `--logs`;
+2. the effective shell (step `shell:`, else the job's, else the workflow's
+   `defaults.run.shell`) is the default, `bash`, `sh`, or has `-e` and turns no
+   option off (`bash {0}` without `-e` is refused);
+3. neither the step nor its job has a `continue-on-error` other than `false`
+   (an expression such as `${{ matrix.experimental }}` counts: it may be true),
+   and neither has an `if:` that never runs it; the step's own `if:` may not be
+   `failure()` or `cancelled()` either.
 
-`if: always()` on the fuzz step is **not** refused: a failed step still fails its
-job (GitHub's workflow syntax: only `continue-on-error` prevents it); on the
-upload steps it is what you want. The detector is
-`toleranceFindings` (`strict.go`), fuzzed with a committed corpus
-(`FuzzToleranceFindings`). `fuzzrun scan` uses it too.
+Anything else is `NOT STRICT file:line: why`, followed by the exact line to
+write (`run: go run github.com/go-fleettools/fuzzrun@… run --time 3m …`); the
+summary counts `N not strict` and the exit is `1`. `if: always()` on the fuzz
+step is **not** refused: a failed step still fails its job (only
+`continue-on-error` prevents that); on the upload steps it is what you want.
+The classifier is `toleranceFindings` (`strict.go`), fuzzed with committed
+corpora (`FuzzToleranceFindings`, `FuzzCommandAllowlist`, `FuzzRewriteWorkflow`).
+`fuzzrun scan` uses it too.
 
 Exit status: `0` everything covered, or some covered and the rest uncertain (a
 repository with no targets is `0` with a note), `1` gaps, a blanket
-`continue-on-error` or a tolerant fuzz step, `2` nothing could be read (no `go.mod`, no workflows, a
+`continue-on-error` or a not strict fuzz step, `2` nothing could be read (no `go.mod`, no workflows, a
 parse error, or every target uncertain).
 
 `fuzzrun census --root <dir> [--report file]` runs the audit over every
@@ -172,13 +182,20 @@ Rewrites `.github/workflows/fuzz.yml` into the form of go-simd/floats#66 with a
 **strict** step (`fuzzrun@v0.10.0`, no `set +e`, no status test: any non-zero
 exit is red; the deadline is exit 0), the crasher uploaded `if: failure()` and
 the per-target logs `if: always()`. Every job fuzzing with one `go test -fuzz`
-step per target gets that one `fuzzrun run` step, and a `fuzzrun run` step an
-earlier version wrote that tolerates exit 1 (what `audit` refuses) is replaced
-the same way; a job-level `continue-on-error` is reported by `audit`, not
-rewritten. Jobs are found by
-parsing the YAML under the top-level `jobs:` key; `gotip test` steps are left
-alone. With no `fuzz.yml`, a nightly one is created. Without `--write` it only
-says what would change. Exit `0` changed, `1` nothing to change, `2` could not.
+step per target gets that one `fuzzrun run` step, and a `fuzzrun run` step the
+audit refuses (`NOT STRICT`) is replaced the same way, key by key: the indent,
+`name`, `id`, `env`, `working-directory` and the flags the step passed are kept;
+`run`, `shell`, `continue-on-error` and a bad `if:` are replaced or dropped. A
+step whose arguments cannot be carried (a `$(…)`, a quoted argument) is an
+error: edit it by hand. A step that is not a `fuzzrun run` or `go test -fuzz`
+call (a `gotip` lane with `continue-on-error`) is left as it is, and `--write`
+prints it as `still NOT STRICT`. A job-level `continue-on-error` is reported by
+`audit`, not rewritten. The result is re-parsed before it is written, and
+`--write` refuses a symlinked `.github`, `workflows` or `fuzz.yml`. Jobs are
+found by parsing the YAML under the top-level `jobs:` key. With no `fuzz.yml`, a
+nightly one is created (`permissions: contents: read`, no persisted credentials).
+Without `--write` it only says what would change. Exit `0` changed, `1` nothing
+to change, `2` could not.
 
 ## `fuzzrun adopt`
 
@@ -213,15 +230,16 @@ run replays what a nightly run would otherwise rediscover.
 ## `fuzzrun scan`
 
 ```sh
-fuzzrun scan --org ORG REPO...
+fuzzrun scan --org ORG [--file NAME]... REPO...
 ```
 
-Reads `.github/workflows/fuzz.yml` of each repo from raw.githubusercontent.com
+Reads `.github/workflows/fuzz.yml` (or each `--file`, repeatable: list a
+repository's workflows with `ghget`) of each repo from raw.githubusercontent.com
 (no REST budget) and prints `fuzzrun=… tolerant=… continue-on-error=…`.
-`tolerant` is the exit-1 tolerance (`-ge 2`) written by `fuzzrun workflow`
-before v0.8.0, which lets a crasher finish green (#23). A file that could not
-be read is `NOT READ`, never an absence. Exit 1 when a repo is tolerant or not
-read.
+`tolerant=true` means the file has a `NOT STRICT` step (the audit's allowlist),
+which lets a crasher finish green (#23). A file that could not be read, is over
+1 MB or does not parse is `NOT READ file: why`, never an absence. Exit 1 when a
+repo is not strict or not read.
 
 ## Why
 
