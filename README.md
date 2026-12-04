@@ -96,7 +96,8 @@ was fuzzed). A step running `fuzzrun run` covers every target (or those of its
 directive in a `tools/fuzzrun` side module: `"$(go -C DIR tool -n
 github.com/go-fleettools/fuzzrun)" run` (with an `env` prefix after `run:`),
 `go -C DIR tool fuzzrun run`, and `go -C DIR install …/fuzzrun` followed by
-`fuzzrun run`. A `$(…)` that is not exactly `go [-C DIR] tool -n …fuzzrun` is one
+`fuzzrun run`. These are read for the NOTE and GAP report, but they cover DIR
+only, never the root, and the strict list below accepts few of them. A `$(…)` that is not exactly `go [-C DIR] tool -n …fuzzrun` is one
 opaque word (`go tool` takes only `-n`: with another flag it fails and the step
 runs nothing, so that is a GAP). `echo "fuzzrun run"`,
 a `# … fuzzrun run` comment or `xfuzzrun run` are not calls. Otherwise only a `go test -fuzz` that go test would really run
@@ -130,9 +131,117 @@ of `GAP`; they do not fail the audit — unless **every** target is uncertain.
 Then the audit decided nothing, and that is exit `2`, not the `0` it gave before
 v0.8.0: an answer not obtained is not a negative.
 
+⛔ **A fuzz step is strict or it is refused: an allowlist, not a list of masks.**
+fuzzrun's exit 1 is a crash or a failure; a step written so that it cannot go
+red on it finishes a nightly GREEN over a crasher (go-authn/scim `FuzzFoldKey`,
+2026-12-03: the `set +e` … `if [ "$status" -ge 2 ]` form that `fuzzrun workflow`
+wrote until v0.8.0). Shell has unboundedly many ways to swallow a status
+(`|| true`, `|| rc=$?`, `|| { …; }`, `$(… || true)`, `! cmd`, `cmd &`,
+`trap 'exit 0' EXIT`, `… || test "$(go env GOARCH)" != amd64`), so the gate
+fails closed. A step that runs `fuzzrun` or `go test -fuzz` is accepted only
+when ALL of these hold:
+
+1. its `run:` is **one of a closed list of forms, matched exactly after
+   trimming** (fuzzrun#28 round 4: the gate no longer parses shell; whatever
+   is not on the list is NOT STRICT). One physical line; no backslash, no
+   quote of any kind, no `#`; no `$` except a whole token `${{ matrix.KEY }}`
+   of a static matrix whose values are literal (checked once per combination
+   with the value pasted in; `inputs.*` and `fromJSON` matrices are refused);
+   every token from `[A-Za-z0-9._/@=:,+-]`. The forms:
+   - `go test` with only `-run -fuzz -fuzztime -fuzzminimizetime -parallel
+     -timeout -tags -race -v -count -cpu -p`, written `-flag=value` or `-flag
+     value` (a value never starts with `-`), a non-empty `-fuzz`, and a
+     package (`-n -list -c -skip -o -exec -toolexec` are refused); `gotip
+     test` follows `go test`;
+   - `go run github.com/go-fleettools/fuzzrun@vX.Y.Z run …` (or
+     `…/fuzzrun/cmd/fuzzrun@vX.Y.Z`), at v0.7.0 or later;
+   - `go tool fuzzrun run …` or `go tool github.com/go-fleettools/fuzzrun run …`,
+     and `go -C DIR tool fuzzrun run …` (DIR relative, without `..`), **only
+     when the audit has read the go.mod that applies** (the repository's, or
+     DIR's for `-C`; the scan, which sees one file, cannot, so it counts these
+     NOT STRICT): `go tool` runs whatever that go.mod names `fuzzrun`. The
+     `tool` directive must be EXACTLY `github.com/go-fleettools/fuzzrun` (not
+     `…/cmd/fuzzrun`, which a prefix module could supply), it must
+     be the ONLY tool whose last element is `fuzzrun`, `require` must name a
+     released `vX.Y.Z` of the module at v0.7.0 or later (no pseudo-version),
+     there must be NO `replace` and no `exclude` at all (`go tool` links the
+     whole build list, so a replaced dependency changes the program), no
+     `vendor` directory, and no `go.work` at or above the directory (any,
+     whether or not it `use`s the module: refused, which is stricter than
+     needed). A go.mod that fails any of these is NOT STRICT with the reason.
+     The `"$(go -C DIR tool -n fuzzrun)" run` form is NOT STRICT (a `$(`, a
+     quote and a `)` are outside the alphabet);
+   - **`go -C DIR` fuzzes DIR**, not the root: the targets of the repository
+     are then NOT counted as fuzzed by that step (a `GAP`, plus a `NOTE`). A
+     repository that keeps fuzzrun in a tools side module has no strict form
+     but `go run github.com/go-fleettools/fuzzrun@vX.Y.Z run`; `wfaudit --fix`
+     (fleettools) has to stop writing the `go -C` form. DIR is a literal
+     relative path: a `${{ … }}` in the `-C` argument (`go -C ${{ matrix.d }}`)
+     is NOT STRICT and credits no directory, the root included; so is a
+     `${{ }}` anywhere in `go` before the subcommand (a matrix value `-C` could
+     supply the flag), a matrix value that does not match
+     `[A-Za-z0-9_.][A-Za-z0-9._/-]*` (no LEADING `-`: `./cmd/lz4-cli` is fine),
+     a matrix of more than 64 combinations, and an `include`/`exclude` or a
+     list that is not written out statically. The program word may itself be a
+     matrix value (`${{ matrix.d }} test`, d = go): each combination is judged,
+     and its directory read, on the text it actually runs;
+   - the `fuzzrun run` flags are a closed set, only `--long` flags: `--time
+     --jobs --parallel --logs --max-load --package --dir`, `--dir` only as `.`.
+     `--help`, `-h`, a bare `fuzzrun`, `./fuzzrun`, `$PWD/fuzzrun` and any
+     other path are refused;
+   - the duration of `--time` and `-fuzztime` is a Go duration of **at least
+     10s**: `1x` or any `Nx` count of executions, `0` and `5s` are refused (a
+     step that fuzzes for nothing is green over everything);
+   - an optional leading `NAME=value` with NAME in `GOMEMLIMIT GOMAXPROCS
+     CGO_ENABLED GOAMD64` and nothing else; `env:` (step, job or workflow)
+     may set those names only, and is a mapping (a scalar such as
+     `env: ${{ fromJSON(…) }}` names its variables at run time: refused).
+   Consequence: an anchored pattern (`-fuzz '^FuzzA$'`), quotes and `$VAR`
+   cannot be written, so a `go test` step that needs them is NOT STRICT: use
+   `fuzzrun run`;
+2. the effective shell (step `shell:`, else the job's, else the workflow's
+   `defaults.run.shell`) is the default, `bash`, `sh`, or `bash|sh` with only
+   `-e -u -E -o pipefail --noprofile --norc` before a final `{0}` and an `-e`,
+   the program a bare name, never a path (`bash {0}` without `-e`, `bash -e -c
+   true {0}` and `./ci/bash -e {0}` are refused);
+3. neither the step nor its job has a `continue-on-error` other than `false`
+   (an expression such as `${{ matrix.experimental }}` counts: it may be true),
+   and neither has an `if:` other than absent, `always()`, `success()` or
+   `!cancelled()` (also as `${{ … }}`);
+4. the job and its steps use no YAML anchor, alias or `<<` merge key where
+   the job fuzzes: the audit does not follow them;
+5. no `working-directory` on the step, on the job's or the workflow's
+   `defaults.run`: it is refused whenever present (the audit does not follow
+   it): run the step from the root, which `go run …@vX.Y.Z run` does;
+6. the steps BEFORE the fuzz step are a pinned `actions/checkout` (no `with:`,
+   or only `fetch-depth` and `persist-credentials`) or `actions/setup-go`
+   (`with:` only `go-version`, `go-version-file`, `cache`), full 40-hex SHA or
+   a major tag `@vN` (`repository`, `ref`, `path`, `sparse-checkout` and
+   `submodules` change the tree that is fuzzed); an `env:` on such a step is
+   refused (it can set `INPUT_REF` and the like), and so is a job or workflow
+   `env:` outside the four names. `actions/setup-go` caches by default: pass
+   `cache: false` to avoid it; poisoning that cache needs write access to the
+   default branch, which the audit does not defend against. Or another
+   strict fuzz step: any other `run:` (it can write `GITHUB_ENV` or
+   `GITHUB_PATH`: `GOFLAGS=-n` makes `go test` run nothing) or `uses:` (a
+   local action, `docker://`, another action, `@main`, `@v4.1.0`) is refused.
+   Steps AFTER the fuzz step are not judged (`upload-artifact` after it is
+   the intended shape). A local action or a `container:` is outside what the
+   audit can see: it reads the workflow file, not what the runner executes.
+
+Anything else is `NOT STRICT file:line: why`, followed by the exact line to
+write (`run: go run github.com/go-fleettools/fuzzrun@… run --time 3m …`); the
+summary counts `N not strict` and the exit is `1`. `if: always()` on the fuzz
+step is **not** refused (nor `success()` or `!cancelled()`): a failed step
+still fails its job (only `continue-on-error` prevents that); on the upload
+steps it is what you want. Any other `if:` is refused.
+The classifier is `toleranceFindings` (`strict.go`), fuzzed with committed
+corpora (`FuzzToleranceFindings`, `FuzzCommandAllowlist`, `FuzzRewriteWorkflow`).
+`fuzzrun scan` uses it too.
+
 Exit status: `0` everything covered, or some covered and the rest uncertain (a
-repository with no targets is `0` with a note), `1` gaps or a blanket
-`continue-on-error`, `2` nothing could be read (no `go.mod`, no workflows, a
+repository with no targets is `0` with a note), `1` gaps, a blanket
+`continue-on-error` or a not strict fuzz step, `2` nothing could be read (no `go.mod`, no workflows, a
 parse error, or every target uncertain).
 
 `fuzzrun census --root <dir> [--report file]` runs the audit over every
@@ -145,12 +254,25 @@ report with the counts.
 fuzzrun workflow --dir <repo> [--write]
 ```
 
-Rewrites `.github/workflows/fuzz.yml` into the form of go-simd/floats#66: every
-job fuzzing with one `go test -fuzz` step per target gets one `fuzzrun run` step
-(exit 2 red, exit 1 tolerated) and a per-target logs artifact. Jobs are found by
-parsing the YAML under the top-level `jobs:` key; `gotip test` steps are left
-alone. With no `fuzz.yml`, a nightly one is created. Without `--write` it only
-says what would change. Exit `0` changed, `1` nothing to change, `2` could not.
+Rewrites `.github/workflows/fuzz.yml` into the form of go-simd/floats#66 with a
+**strict** step (`fuzzrun@v0.10.0`, no `set +e`, no status test: any non-zero
+exit is red; the deadline is exit 0), the crasher uploaded `if: failure()` and
+the per-target logs `if: always()`. Every job fuzzing with one `go test -fuzz`
+step per target gets that one `fuzzrun run` step, and a `fuzzrun run` step the
+audit refuses (`NOT STRICT`) is replaced the same way, key by key: the indent,
+`name`, `id`, `env` and the flags the step passed are kept (a `working-directory`
+is kept too and the result is then reported `still NOT STRICT`);
+`run`, `shell`, `continue-on-error` and a bad `if:` are replaced or dropped. A
+step whose arguments cannot be carried (a `$(…)`, a quoted argument) is an
+error: edit it by hand. A step that is not a `fuzzrun run` or `go test -fuzz`
+call (a `gotip` lane with `continue-on-error`) is left as it is, and `--write`
+prints it as `still NOT STRICT`. A job-level `continue-on-error` is reported by
+`audit`, not rewritten. The result is re-parsed before it is written, and
+`--write` refuses a symlinked `.github`, `workflows` or `fuzz.yml`. Jobs are
+found by parsing the YAML under the top-level `jobs:` key. With no `fuzz.yml`, a
+nightly one is created (`permissions: contents: read`, no persisted credentials).
+Without `--write` it only says what would change. Exit `0` changed, `1` nothing
+to change, `2` could not, or the written file is still `NOT STRICT`.
 
 ## `fuzzrun adopt`
 
@@ -185,15 +307,16 @@ run replays what a nightly run would otherwise rediscover.
 ## `fuzzrun scan`
 
 ```sh
-fuzzrun scan --org ORG REPO...
+fuzzrun scan --org ORG [--file NAME]... REPO...
 ```
 
-Reads `.github/workflows/fuzz.yml` of each repo from raw.githubusercontent.com
+Reads `.github/workflows/fuzz.yml` (or each `--file`, repeatable: list a
+repository's workflows with `ghget`) of each repo from raw.githubusercontent.com
 (no REST budget) and prints `fuzzrun=… tolerant=… continue-on-error=…`.
-`tolerant` is the exit-1 tolerance (`-ge 2`) written by `fuzzrun workflow`
-before v0.8.0, which lets a crasher finish green (#23). A file that could not
-be read is `NOT READ`, never an absence. Exit 1 when a repo is tolerant or not
-read.
+`tolerant=true` means the file has a `NOT STRICT` step (the audit's allowlist),
+which lets a crasher finish green (#23). A file that could not be read, is over
+1 MB or does not parse is `NOT READ file: why`, never an absence. Exit 1 when a
+repo is not strict or not read.
 
 ## Why
 

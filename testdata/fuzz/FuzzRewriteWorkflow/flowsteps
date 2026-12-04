@@ -1,0 +1,2 @@
+go test fuzz v1
+string("jobs:\n  a:\n    steps: [{run: 'go test -fuzz FuzzA .'}, {run: 'go test -fuzz FuzzB .'}]\n")

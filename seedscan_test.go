@@ -70,6 +70,32 @@ func TestDefaultCacheNamesTheModule(t *testing.T) {
 	}
 }
 
+// A file over 1 MB or one that does not parse is NOT READ, never "clean"; one of
+// exactly 1 MB is read.
+func TestScanBodyLimitAndParse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/big/"):
+			w.Write([]byte("#" + strings.Repeat("x", 1<<20)))
+		case strings.Contains(r.URL.Path, "/edge/"):
+			w.Write([]byte("#" + strings.Repeat("x", 1<<20-2) + "\n"))
+		case strings.Contains(r.URL.Path, "/bad/"):
+			w.Write([]byte("a: [\n"))
+		}
+	}))
+	defer srv.Close()
+	for repo, want := range map[string]string{
+		"big":  "NOT READ fuzz.yml: over 1 MB",
+		"edge": "o/edge fuzzrun=false tolerant=false",
+		"bad":  "NOT READ fuzz.yml: does not parse",
+	} {
+		out, _, _ := execute(t, "scan", "--org", "o", "--base", srv.URL, repo)
+		if !strings.Contains(out, want) {
+			t.Errorf("%s: %q, want %q", repo, out, want)
+		}
+	}
+}
+
 func TestScan(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -94,7 +120,7 @@ func TestScan(t *testing.T) {
 		t.Errorf("exit %d\n%s", code, out)
 	}
 	out, _, code = execute(t, "scan", "--org", "o", "--base", srv.URL, "boom")
-	if code != 1 || !strings.Contains(out, "NOT READ HTTP 500") {
+	if code != 1 || !strings.Contains(out, "NOT READ fuzz.yml: HTTP 500") {
 		t.Errorf("exit %d\n%s", code, out)
 	}
 	_, _, code = execute(t, "scan", "--base", srv.URL, "x")

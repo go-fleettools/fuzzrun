@@ -31,10 +31,12 @@ func decoded(t *testing.T, s string) any {
 	return v
 }
 
-// go-simd/floats's fuzz.yml before #66 must become the one #66 wrote.
+// go-simd/floats's fuzz.yml before #66 must become the form of #66 with a STRICT
+// step (floats-strict.yml; floats-new is #66 as written, which tolerates exit 1
+// and which `audit` now refuses).
 func TestRewriteFloatsOldIsNew(t *testing.T) {
 	old := readFile(t, "testdata/audit/floats-old/.github/workflows/fuzz.yml")
-	want := readFile(t, "testdata/audit/floats-new/.github/workflows/fuzz.yml")
+	want := readFile(t, "testdata/workflow/floats-strict.yml")
 	got, n, err := rewriteWorkflow(old)
 	if err != nil || n != 9 {
 		t.Fatalf("n=%d err=%v", n, err)

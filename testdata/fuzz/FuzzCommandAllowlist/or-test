@@ -1,0 +1,2 @@
+go test fuzz v1
+string("go test -fuzz F . || test \"$(go env GOARCH)\" != amd64")

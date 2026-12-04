@@ -1,0 +1,2 @@
+go test fuzz v1
+string("jobs: {a: {steps: [{run: 'fuzzrun run || true'}]}}\n")

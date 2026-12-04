@@ -1,0 +1,2 @@
+go test fuzz v1
+string("GOMEMLIMIT=2GiB go test -run '^$' -fuzz '^FuzzA$' -fuzztime 1m ./...")

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("jobs:\n  f:\n    continue-on-error: ${{ x }}\n    steps:\n      - continue-on-error: true\n        if: false\n        run: go test -fuzz F \\\n          . | tee x \\\n          || true\n")

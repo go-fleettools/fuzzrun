@@ -154,30 +154,50 @@ func seedCorpusCmd() *cobra.Command {
 // scanRepo reads .github/workflows/fuzz.yml of org/repo on the default branch
 // and describes it: whether it exists, runs fuzzrun, and tolerates exit 1 (the
 // `-ge 2` test fuzzrun workflow wrote before v0.8.0).
-func scanRepo(client *http.Client, base, org, repo string) string {
-	resp, err := client.Get(base + "/" + org + "/" + repo + "/HEAD/.github/workflows/fuzz.yml")
-	if err != nil {
-		return fmt.Sprintf("%s/%s NOT READ %v", org, repo, err)
+func scanRepo(client *http.Client, base, org, repo string, files []string) string {
+	const maxBody = 1 << 20
+	var fuzzr, tolerant, coe, found bool
+	for _, f := range files {
+		resp, err := client.Get(base + "/" + org + "/" + repo + "/HEAD/.github/workflows/" + f)
+		if err != nil {
+			return fmt.Sprintf("%s/%s NOT READ %s: %v", org, repo, f, err)
+		}
+		b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+		resp.Body.Close()
+		if err != nil {
+			return fmt.Sprintf("%s/%s NOT READ %s: %v", org, repo, f, err)
+		}
+		switch resp.StatusCode {
+		case http.StatusOK:
+		case http.StatusNotFound:
+			continue
+		default:
+			return fmt.Sprintf("%s/%s NOT READ %s: HTTP %d", org, repo, f, resp.StatusCode)
+		}
+		if len(b) > maxBody {
+			return fmt.Sprintf("%s/%s NOT READ %s: over 1 MB", org, repo, f)
+		}
+		fs, err := scanFindings(b)
+		if err != nil {
+			return fmt.Sprintf("%s/%s NOT READ %s: does not parse: %v", org, repo, f, err)
+		}
+		found = true
+		s := string(b)
+		// not strict: the gate of `fuzzrun audit` (strict.go) over the file, or
+		// the `-ge 2` text the first version of this scan looked for.
+		tolerant = tolerant || len(fs) > 0 || strings.Contains(s, "-ge 2")
+		fuzzr = fuzzr || strings.Contains(s, "fuzzrun")
+		coe = coe || strings.Contains(s, "continue-on-error: true")
 	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Sprintf("%s/%s NOT READ %v", org, repo, err)
+	if !found {
+		return fmt.Sprintf("%s/%s no %s", org, repo, strings.Join(files, ", "))
 	}
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusNotFound:
-		return fmt.Sprintf("%s/%s no fuzz.yml", org, repo)
-	default:
-		return fmt.Sprintf("%s/%s NOT READ HTTP %d", org, repo, resp.StatusCode)
-	}
-	s := string(b)
-	return fmt.Sprintf("%s/%s fuzzrun=%v tolerant=%v continue-on-error=%v", org, repo,
-		strings.Contains(s, "fuzzrun"), strings.Contains(s, "-ge 2"), strings.Contains(s, "continue-on-error: true"))
+	return fmt.Sprintf("%s/%s fuzzrun=%v tolerant=%v continue-on-error=%v", org, repo, fuzzr, tolerant, coe)
 }
 
 func scanCmd() *cobra.Command {
 	var org, base string
+	var files []string
 	cmd := &cobra.Command{
 		Use:   "scan --org ORG REPO...",
 		Short: "Say which repositories carry the exit-1-tolerant fuzz workflow",
@@ -193,7 +213,7 @@ func scanCmd() *cobra.Command {
 			client := &http.Client{Timeout: 30 * time.Second}
 			bad := false
 			for _, r := range repos {
-				line := scanRepo(client, base, org, r)
+				line := scanRepo(client, base, org, r, files)
 				fmt.Fprintln(cmd.OutOrStdout(), line)
 				if strings.Contains(line, "tolerant=true") || strings.Contains(line, "NOT READ") {
 					bad = true
@@ -206,6 +226,7 @@ func scanCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&org, "org", "", "organisation")
+	cmd.Flags().StringSliceVar(&files, "file", []string{"fuzz.yml"}, "workflow file under .github/workflows to read (repeatable; list a repository's with ghget)")
 	cmd.Flags().StringVar(&base, "base", "https://raw.githubusercontent.com", "raw content base URL")
 	return cmd
 }

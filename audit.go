@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -40,7 +41,10 @@ type auditReport struct {
 	targets []target
 	gaps    []gap
 	blanket []string // "file: job/step" fuzz steps under continue-on-error: true
-	notes   []string
+	// tolerant lists "file:line: why" for every fuzz step whose failure cannot
+	// turn the job red (see strict.go).
+	tolerant []string
+	notes    []string
 	// uncertain lists fuzz steps the audit cannot read (a -fuzz pattern computed
 	// at run time, a make target, a script, a working-directory). When there are
 	// any, the uncovered targets are unsure, not gaps: the step might fuzz them.
@@ -122,16 +126,54 @@ func matrixCombinations(m map[string]any) (out []combination, exact bool) {
 	if len(m) == 0 {
 		return nil, true
 	}
+	// ⛔ round 7: anything this cannot read statically (an expression in place of a
+	// list, an include/exclude entry that is not a mapping of scalars) makes the
+	// matrix not exact, so a strict step over it is refused.
+	static := true
 	keys := make([]string, 0, len(m))
 	for k, v := range m {
 		if k == "include" || k == "exclude" {
+			if s, ok := v.(string); ok && s != "" {
+				static = false
+			}
+			if l, ok := v.([]any); ok {
+				for _, e := range l {
+					em, ok := e.(map[string]any)
+					if !ok {
+						static = false
+						continue
+					}
+					for _, ev := range em {
+						if _, ok := scalarStr(ev); !ok {
+							static = false
+						}
+					}
+				}
+			}
 			continue
 		}
 		if len(listValues(v)) > 0 {
 			keys = append(keys, k)
+		} else if s, ok := v.(string); ok && strings.Contains(s, "${{") {
+			static = false
 		}
 	}
+	defer func() {
+		if !static {
+			exact = false
+		}
+	}()
 	sort.Strings(keys)
+	// ⛔ round 8: the size of the cross product is computed BEFORE it is built (3.2M
+	// combinations took 1.1 s), with a multiply that cannot overflow.
+	size := 1
+	for _, k := range keys {
+		if n := len(listValues(m[k])); size > maxExpandable/n {
+			return nil, false
+		} else {
+			size *= n
+		}
+	}
 	product := []combination{{}}
 	for _, k := range keys {
 		var next []combination
@@ -246,6 +288,59 @@ func substitute(s string, c combination) (string, bool) {
 }
 
 // isTrue reports a continue-on-error value that is the literal true.
+// fuzzrunWorkDir is the directory a `go -C DIR ... fuzzrun ... run` line starts
+// fuzzrun in ("." when no line of the script has that shape): the tool is run
+// with DIR as its working directory, so it fuzzes DIR, not the repository root.
+func fuzzrunWorkDir(script string) string {
+	script = strings.ReplaceAll(script, "\\\n", " ")
+	for _, line := range strings.Split(script, "\n") {
+		ws := strings.Fields(line)
+		for len(ws) > 0 && isAssignment(ws[0]) {
+			ws = ws[1:]
+		}
+		if len(ws) >= 2 && strings.Contains(line, "fuzzrun") && hasWord(ws, "run", "tool") &&
+			(strings.Contains(ws[0], "${{") || (ws[0] == "go" && exprBeforeSubcommand(line))) {
+			// ⛔ round 7: a matrix value may BE the flag (`go ${{ matrix.d }} sub run`
+			// with `-C`): an expression before the subcommand credits no directory.
+			return "${{ expression }}"
+		}
+		if len(ws) >= 3 && ws[0] == "go" && ws[1] == "-C" && strings.Contains(ws[2], "${{") && strings.Contains(line, "fuzzrun") {
+			// ⛔ the words were split before any substitution, so `${{ matrix.d }}` is
+			// three of them: the directory is not known, and the root is not credited.
+			// A run or tool word was already refused above (exprBeforeSubcommand);
+			// what is left here (an install) neither runs nor credits anything.
+			continue
+		}
+		if len(ws) < 5 || ws[0] != "go" || ws[1] != "-C" || !strings.Contains(line, "fuzzrun") {
+			continue
+		}
+		// `go -C DIR install fuzzrun` and `go -C DIR tool -n fuzzrun` only build or
+		// name the program; `go -C DIR run PKG` and `go -C DIR tool NAME` run it in DIR.
+		if ws[3] != "run" && (ws[3] != "tool" || ws[4] == "-n") {
+			continue
+		}
+		if d := path.Clean(ws[2]); d != "." {
+			return d
+		}
+	}
+	return "."
+}
+
+// comboWorkDir is the directory the script runs fuzzrun in, judged on the text
+// EACH matrix combination runs: "." only when every combination yields ".".
+func comboWorkDir(script string, combos []combination) string {
+	for _, c := range combos {
+		s := script
+		if c != nil {
+			s, _ = substitute(script, c)
+		}
+		if d := fuzzrunWorkDir(s); d != "." {
+			return d
+		}
+	}
+	return "."
+}
+
 func isTrue(v any) bool {
 	switch x := v.(type) {
 	case bool:
@@ -664,6 +759,14 @@ func auditAt(dir string, requireRoot bool) (*auditReport, error) {
 			return nil, fmt.Errorf("%s: %w", filepath.Base(f), err)
 		}
 		base := filepath.ToSlash(filepath.Join(".github", "workflows", filepath.Base(f)))
+		// ⛔ the gate of fuzzrun#23: a fuzz step that cannot go red on exit 1.
+		var tol []finding
+		if strictGate {
+			tol, _ = toleranceFindingsIn(b, dirToolChecker(dir)) // b was parsed as YAML just above: it cannot fail here
+		}
+		for _, x := range tol {
+			rep.tolerant = append(rep.tolerant, fmt.Sprintf("%s:%d: %s", base, x.line, x.msg))
+		}
 		jobs := make([]string, 0, len(wf.Jobs))
 		for j := range wf.Jobs {
 			jobs = append(jobs, j)
@@ -688,7 +791,20 @@ func auditAt(dir string, requireRoot bool) (*auditReport, error) {
 				if isTrue(st.COE) || isTrue(job.COE) {
 					rep.blanket = append(rep.blanket, fmt.Sprintf("%s: job %s, %q: continue-on-error: true", base, jn, label))
 				}
-				if fuzzr {
+				// ⛔ round 8: the directory is read from the script EACH COMBINATION
+				// runs (substituted), never from the raw text: a matrix value may be the
+				// program word (`${{ matrix.d }} -C sub run`, d = go) or the subcommand
+				// (`go -C test ${{ matrix.d }}`, d = run). One combination that runs
+				// elsewhere than the root is enough to credit the root with nothing.
+				combos, exact := matrixCombinations(job.Strategy.Matrix)
+				if len(combos) == 0 {
+					combos = []combination{nil} // no matrix: one pass, as written
+				}
+				if d := comboWorkDir(st.Run, combos); fuzzr && d != "." {
+					// ⛔ G2: `go -C DIR tool fuzzrun run` starts fuzzrun IN DIR, so it
+					// fuzzes DIR's targets, not this repository's root.
+					rep.notes = append(rep.notes, fmt.Sprintf("%s: job %s, %q: fuzzrun runs in %s, so the targets of this directory are not counted as fuzzed by it", base, jn, label, d))
+				} else if fuzzr {
 					for _, t := range ts {
 						if len(fpk) == 0 || matchPkg(t.pkg, fpk) {
 							covered[t] = true
@@ -702,10 +818,6 @@ func auditAt(dir string, requireRoot bool) (*auditReport, error) {
 				// came out UNCERTAIN. Measured on go-crdt/crdt: 35 targets, 35
 				// uncertain, exit 0 -- a lane green while deciding nothing,
 				// over a matrix written out in full in the file.
-				combos, exact := matrixCombinations(job.Strategy.Matrix)
-				if len(combos) == 0 {
-					combos = []combination{nil} // no matrix: one pass, as written
-				}
 				// ⛔ AND THE SUBSTITUTION IS ON THE SCRIPT, NOT ON THE PARSED
 				// OPERANDS. Substituting each operand was the obvious shape and
 				// it did nothing: `words` splits on whitespace, so
@@ -735,7 +847,7 @@ func auditAt(dir string, requireRoot bool) (*auditReport, error) {
 					}
 				}
 				if !exact && len(invs) > 0 {
-					rep.notes = append(rep.notes, fmt.Sprintf("%s: job %s, %q: the matrix holds both a list and `include`, so the combinations were crossed rather than paired: a target may read as covered by a job that never ran", base, jn, label))
+					rep.notes = append(rep.notes, fmt.Sprintf("%s: job %s, %q: the matrix is not one the audit reads exactly (a list and `include` together are crossed rather than paired; an include, exclude or list it cannot read statically is not expanded): a target may read as covered by a job that never ran", base, jn, label))
 				}
 			}
 		}
@@ -820,29 +932,44 @@ func (r *auditReport) write(out io.Writer) {
 	for _, b := range r.blanket {
 		fmt.Fprintln(out, "BLANKET", b)
 	}
+	for _, b := range r.tolerant {
+		fmt.Fprintln(out, "NOT STRICT", b)
+	}
 	for _, u := range r.uncertain {
 		fmt.Fprintln(out, "UNCERTAIN step", u)
 	}
 	for _, g := range r.unsure {
 		fmt.Fprintf(out, "UNCERTAIN %s %s: %s, and a step the audit cannot read may fuzz it\n", g.t.pkg, g.t.name, g.reason)
 	}
-	fmt.Fprintf(out, "audit: %d targets, %d without a workflow, %d blanket continue-on-error, %d uncertain\n",
-		len(r.targets), len(r.gaps), len(r.blanket), len(r.unsure))
+	fmt.Fprintf(out, "audit: %d targets, %d without a workflow, %d blanket continue-on-error, %d uncertain, %d not strict\n",
+		len(r.targets), len(r.gaps), len(r.blanket), len(r.unsure), len(r.tolerant))
 }
 
 func auditCmd() *cobra.Command {
 	var dir string
 	cmd := &cobra.Command{
 		Use:   "audit",
-		Short: "Report the fuzz targets no workflow fuzzes, and fuzz steps under a blanket continue-on-error",
+		Short: "Report the fuzz targets no workflow fuzzes, and fuzz steps that tolerate exit 1 (a crasher)",
 		Long: `Parses the test files of the module at --dir for FuzzXxx targets, reads
 .github/workflows/*.yml and reports each target no workflow fuzzes. A step that
 runs "fuzzrun run" covers every target; otherwise only a "go test -fuzz"
 that go test would really run counts (the pattern is an unanchored regexp, must
 match exactly one target, and the step must name a single package).
 
-Exit status: 0 everything covered (or no targets), 1 gaps or a blanket
-continue-on-error, 2 nothing could be read (no go.mod, no workflows, a parse error,
+A fuzz step is accepted only when it is strict (an allowlist: shell has
+unboundedly many ways to swallow an exit status). Anything else is a
+"NOT STRICT file:line: why" line, with the exact run: to write. Strict means
+ALL of: the run: is ONE simple command (go ... or fuzzrun ..., arguments only
+words, flags, quotes, $NAME and matrix.*/inputs.* expressions: no | || && ; & !
+$( ) backticks, redirection, braces, second line, set, trap, exit, if); the
+effective shell (step, else job defaults.run.shell, else workflow
+defaults.run.shell) is the default, bash, sh, or has -e; neither the step nor
+its job has continue-on-error other than false or an if: that never runs it (the
+step's if: may not be failure() or cancelled()). "if: always()" is fine: a
+failed step still fails its job. A tee + PIPESTATUS form is refused too.
+
+Exit status: 0 everything covered (or no targets), 1 gaps, a blanket
+continue-on-error or a not-strict fuzz step, 2 nothing could be read (no go.mod, no workflows, a parse error,
 or every target uncertain because no step fuzzing it could be read).`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -851,7 +978,7 @@ or every target uncertain because no step fuzzing it could be read).`,
 				return &exitError{2, err}
 			}
 			rep.write(cmd.OutOrStdout())
-			if len(rep.gaps)+len(rep.blanket) > 0 {
+			if len(rep.gaps)+len(rep.blanket)+len(rep.tolerant) > 0 {
 				return &exitError{code: 1}
 			}
 			// ⛔ EVERY TARGET UNCERTAIN IS AN AUDIT THAT DECIDED NOTHING, and it
