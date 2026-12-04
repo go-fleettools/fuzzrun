@@ -146,13 +146,16 @@ func commandProblemIn(script string, combos []combination, exact bool) string {
 	if len(combos) > maxCombinations {
 		return fmt.Sprintf("the matrix has %d combinations, more than the %d the audit expands", len(combos), maxCombinations)
 	}
-	if exprBeforeSubcommand(script) {
-		return "an expression where a flag or the subcommand of go goes: it may supply -C or another subcommand"
-	}
 	for _, c := range combos {
 		s, ok := substitute(script, c)
 		if !ok {
 			return exprProblem
+		}
+		// ⛔ round 8: the program word may itself be a matrix value (d = go): it is
+		// judged as the literal it becomes, and any expression left before the
+		// subcommand is refused.
+		if exprBeforeSubcommand(leadProgram(script, c)) {
+			return "an expression where a flag or the subcommand of go goes: it may supply -C or another subcommand"
 		}
 		if why := matrixValueProblem(script, c); why != "" {
 			return why

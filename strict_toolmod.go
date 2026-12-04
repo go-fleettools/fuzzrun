@@ -200,10 +200,14 @@ func withProblem(st *yaml.Node, action string) string {
 // maxCombinations bounds the matrix a strict step may expand.
 const maxCombinations = 64
 
+// maxExpandable bounds the cross product matrixCombinations builds at all; a
+// larger one is left unexpanded (not exact), which refuses a strict step.
+const maxExpandable = 4096
+
 // matrixValueShape: a value pasted into a command is a plain identifier, a
 // number, a duration or a relative path: it never starts with `-` (a flag), and
 // holds nothing else.
-var matrixValueShape = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9._/]*$`)
+var matrixValueShape = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9._/-]*$`)
 
 // matrixValueProblem judges the values this combination pastes into script, or "".
 func matrixValueProblem(script string, c combination) string {
@@ -213,6 +217,22 @@ func matrixValueProblem(script string, c combination) string {
 		}
 	}
 	return ""
+}
+
+// leadProgram replaces a program word that is a whole `${{ matrix.KEY }}` (after
+// the assignments) with this combination's value, and leaves the rest as written.
+func leadProgram(script string, c combination) string {
+	ws := strings.Fields(script)
+	i := 0
+	for i < len(ws) && assignment.MatchString(ws[i]) {
+		i++
+	}
+	if i+2 < len(ws) && ws[i] == "${{" && ws[i+2] == "}}" && strings.HasPrefix(ws[i+1], "matrix.") {
+		if v, ok := c[strings.TrimPrefix(ws[i+1], "matrix.")]; ok {
+			ws = append(append(append([]string{}, ws[:i]...), v), ws[i+3:]...)
+		}
+	}
+	return strings.Join(ws, " ")
 }
 
 // exprBeforeSubcommand: a ${{ }} at a place of `go` where a flag or the

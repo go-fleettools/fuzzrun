@@ -180,9 +180,11 @@ when ALL of these hold:
      is NOT STRICT and credits no directory, the root included; so is a
      `${{ }}` anywhere in `go` before the subcommand (a matrix value `-C` could
      supply the flag), a matrix value that does not match
-     `[A-Za-z0-9_.][A-Za-z0-9._/]*` (no leading `-`), a matrix of more than 64
-     combinations, and an `include`/`exclude` or a list that is not written out
-     statically;
+     `[A-Za-z0-9_.][A-Za-z0-9._/-]*` (no LEADING `-`: `./cmd/lz4-cli` is fine),
+     a matrix of more than 64 combinations, and an `include`/`exclude` or a
+     list that is not written out statically. The program word may itself be a
+     matrix value (`${{ matrix.d }} test`, d = go): each combination is judged,
+     and its directory read, on the text it actually runs;
    - the `fuzzrun run` flags are a closed set, only `--long` flags: `--time
      --jobs --parallel --logs --max-load --package --dir`, `--dir` only as `.`.
      `--help`, `-h`, a bare `fuzzrun`, `./fuzzrun`, `$PWD/fuzzrun` and any

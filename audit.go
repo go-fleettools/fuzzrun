@@ -164,6 +164,16 @@ func matrixCombinations(m map[string]any) (out []combination, exact bool) {
 		}
 	}()
 	sort.Strings(keys)
+	// ⛔ round 8: the size of the cross product is computed BEFORE it is built (3.2M
+	// combinations took 1.1 s), with a multiply that cannot overflow.
+	size := 1
+	for _, k := range keys {
+		if n := len(listValues(m[k])); size > maxExpandable/n {
+			return nil, false
+		} else {
+			size *= n
+		}
+	}
 	product := []combination{{}}
 	for _, k := range keys {
 		var next []combination
@@ -288,7 +298,8 @@ func fuzzrunWorkDir(script string) string {
 		for len(ws) > 0 && isAssignment(ws[0]) {
 			ws = ws[1:]
 		}
-		if len(ws) >= 2 && ws[0] == "go" && strings.Contains(line, "fuzzrun") && exprBeforeSubcommand(line) && hasWord(ws, "run", "tool") {
+		if len(ws) >= 2 && strings.Contains(line, "fuzzrun") && hasWord(ws, "run", "tool") &&
+			(strings.Contains(ws[0], "${{") || (ws[0] == "go" && exprBeforeSubcommand(line))) {
 			// ⛔ round 7: a matrix value may BE the flag (`go ${{ matrix.d }} sub run`
 			// with `-C`): an expression before the subcommand credits no directory.
 			return "${{ expression }}"
@@ -309,6 +320,21 @@ func fuzzrunWorkDir(script string) string {
 			continue
 		}
 		if d := path.Clean(ws[2]); d != "." {
+			return d
+		}
+	}
+	return "."
+}
+
+// comboWorkDir is the directory the script runs fuzzrun in, judged on the text
+// EACH matrix combination runs: "." only when every combination yields ".".
+func comboWorkDir(script string, combos []combination) string {
+	for _, c := range combos {
+		s := script
+		if c != nil {
+			s, _ = substitute(script, c)
+		}
+		if d := fuzzrunWorkDir(s); d != "." {
 			return d
 		}
 	}
@@ -765,7 +791,16 @@ func auditAt(dir string, requireRoot bool) (*auditReport, error) {
 				if isTrue(st.COE) || isTrue(job.COE) {
 					rep.blanket = append(rep.blanket, fmt.Sprintf("%s: job %s, %q: continue-on-error: true", base, jn, label))
 				}
-				if d := fuzzrunWorkDir(st.Run); fuzzr && d != "." {
+				// ⛔ round 8: the directory is read from the script EACH COMBINATION
+				// runs (substituted), never from the raw text: a matrix value may be the
+				// program word (`${{ matrix.d }} -C sub run`, d = go) or the subcommand
+				// (`go -C test ${{ matrix.d }}`, d = run). One combination that runs
+				// elsewhere than the root is enough to credit the root with nothing.
+				combos, exact := matrixCombinations(job.Strategy.Matrix)
+				if len(combos) == 0 {
+					combos = []combination{nil} // no matrix: one pass, as written
+				}
+				if d := comboWorkDir(st.Run, combos); fuzzr && d != "." {
 					// ⛔ G2: `go -C DIR tool fuzzrun run` starts fuzzrun IN DIR, so it
 					// fuzzes DIR's targets, not this repository's root.
 					rep.notes = append(rep.notes, fmt.Sprintf("%s: job %s, %q: fuzzrun runs in %s, so the targets of this directory are not counted as fuzzed by it", base, jn, label, d))
@@ -783,10 +818,6 @@ func auditAt(dir string, requireRoot bool) (*auditReport, error) {
 				// came out UNCERTAIN. Measured on go-crdt/crdt: 35 targets, 35
 				// uncertain, exit 0 -- a lane green while deciding nothing,
 				// over a matrix written out in full in the file.
-				combos, exact := matrixCombinations(job.Strategy.Matrix)
-				if len(combos) == 0 {
-					combos = []combination{nil} // no matrix: one pass, as written
-				}
 				// ⛔ AND THE SUBSTITUTION IS ON THE SCRIPT, NOT ON THE PARSED
 				// OPERANDS. Substituting each operand was the obvious shape and
 				// it did nothing: `words` splits on whitespace, so
@@ -816,7 +847,7 @@ func auditAt(dir string, requireRoot bool) (*auditReport, error) {
 					}
 				}
 				if !exact && len(invs) > 0 {
-					rep.notes = append(rep.notes, fmt.Sprintf("%s: job %s, %q: the matrix holds both a list and `include`, so the combinations were crossed rather than paired: a target may read as covered by a job that never ran", base, jn, label))
+					rep.notes = append(rep.notes, fmt.Sprintf("%s: job %s, %q: the matrix is not one the audit reads exactly (a list and `include` together are crossed rather than paired; an include, exclude or list it cannot read statically is not expanded): a target may read as covered by a job that never ran", base, jn, label))
 				}
 			}
 		}
