@@ -296,14 +296,8 @@ func fuzzrunWorkDir(script string) string {
 		if len(ws) >= 3 && ws[0] == "go" && ws[1] == "-C" && strings.Contains(ws[2], "${{") && strings.Contains(line, "fuzzrun") {
 			// ⛔ the words were split before any substitution, so `${{ matrix.d }}` is
 			// three of them: the directory is not known, and the root is not credited.
-			// The argument ends at the word that closes the expression.
-			k := 2
-			for k < len(ws) && !strings.Contains(ws[k], "}}") {
-				k++
-			}
-			if k+2 < len(ws) && (ws[k+1] == "run" || (ws[k+1] == "tool" && ws[k+2] != "-n")) {
-				return "${{ expression }}"
-			}
+			// A run or tool word was already refused above (exprBeforeSubcommand);
+			// what is left here (an install) neither runs nor credits anything.
 			continue
 		}
 		if len(ws) < 5 || ws[0] != "go" || ws[1] != "-C" || !strings.Contains(line, "fuzzrun") {

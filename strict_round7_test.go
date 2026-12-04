@@ -95,3 +95,50 @@ func TestRound7EnvBeforeFuzzStep(t *testing.T) {
 		t.Errorf("no env: %v", fs)
 	}
 }
+
+// The guards hold per combination: a bad value in the LAST one is refused, and
+// the helper predicates answer on both sides of each condition.
+func TestRound7Guards(t *testing.T) {
+	const run = "go test -fuzz=${{ matrix.f }} -fuzztime=1m ."
+	fs, _ := toleranceFindings([]byte(matrixWF("        f: [FuzzA, '-run']\n", run)))
+	if len(fs) != 1 || !strings.Contains(fs[0].msg, "plain identifier") {
+		t.Errorf("late bad value: %v", fs)
+	}
+	fs, _ = toleranceFindings([]byte(matrixWF("        t: [1m, 0s]\n", "go test -fuzz=FuzzA -fuzztime=${{ matrix.t }} .")))
+	if len(fs) != 1 || !strings.Contains(fs[0].msg, "below the floor") {
+		t.Errorf("late short budget: %v", fs)
+	}
+	if got := matrixValueProblem("x ${{ matrix.f }}", combination{"f": "-x"}); got == "" {
+		t.Error("dash value accepted")
+	}
+	if got := matrixValueProblem("x ${{ matrix.f }}", combination{"f": "ok"}); got != "" {
+		t.Errorf("plain value refused: %s", got)
+	}
+	if got := matrixValueProblem("x ${{ matrix.f }}", combination{}); got != "" {
+		t.Errorf("absent key refused: %s", got)
+	}
+	for script, want := range map[string]bool{
+		"":                              false,
+		"${{ matrix.a }} test":          false,
+		"make ${{ matrix.a }}":          false,
+		"FOO=1 go ${{ matrix.a }} test": true,
+		"gotip ${{ matrix.a }} sub run": true,
+		"go test ${{ matrix.a }}":       false,
+		"go build ${{ matrix.a }}":      true,
+	} {
+		if got := exprBeforeSubcommand(script); got != want {
+			t.Errorf("exprBeforeSubcommand(%q) = %v", script, got)
+		}
+	}
+	for line, want := range map[string]string{
+		"go -C ${{ matrix.d }} run github.com/x/fuzzrun@v1":     "${{ expression }}",
+		"go -C ${{ matrix.d }} tool fuzzrun":                    "${{ expression }}",
+		"go -C ${{ matrix.d }} tool -n fuzzrun":                 "${{ expression }}",
+		"go -C ${{ matrix.d }} install github.com/x/fuzzrun@v1": ".",
+		"go -C ${{ matrix.d }} run":                             ".",
+	} {
+		if got := fuzzrunWorkDir(line); got != want {
+			t.Errorf("fuzzrunWorkDir(%q) = %q, want %q", line, got, want)
+		}
+	}
+}
