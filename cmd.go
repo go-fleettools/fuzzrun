@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -41,7 +42,25 @@ const (
 	// and counted, never silent, and it does not make the run exit 1 -- see
 	// classify for why that is the line to draw.
 	vDeadline verdict = "DEADLINE"
+	// vTimeout: `go test` outlived the budget plus killGrace and fuzzrun killed
+	// its process group. It is a FAILURE (exit 1), never a deadline: a hang is
+	// not the engine's benign wind-down, and a lane must not read it as one.
+	vTimeout verdict = "TIMEOUT"
 )
+
+// defaultKillGrace is how long past -fuzztime a `go test` may run (compiling,
+// baseline coverage, winding the workers down) before it is killed.
+const defaultKillGrace = 3 * time.Minute
+
+// killGrace is a variable so a test can shorten it.
+var killGrace = defaultKillGrace
+
+// fuzzBudget is the wall time -fuzztime allows, when it is a duration; "100x"
+// (an execution count) has none and is not bounded here.
+func fuzzBudget(fuzzTime string) (time.Duration, bool) {
+	d, err := time.ParseDuration(fuzzTime)
+	return d, err == nil
+}
 
 // classify decides a FAILING target's verdict from what `go test` printed.
 //
@@ -63,11 +82,19 @@ func classify(output, pkg string) (verdict, string) {
 	if p, ok := parseCrasher(output, pkg); ok {
 		return vCrash, p
 	}
-	if strings.Contains(output, "context deadline exceeded") {
+	if deadlineLine.MatchString(output) {
 		return vDeadline, ""
 	}
 	return vFail, ""
 }
+
+// deadlineLine is the fuzzing engine's OWN line when the coordinator's deadline
+// arrives (internal/fuzz/worker.go: "fuzzing process hung or terminated
+// unexpectedly: %v" with the context's error), alone on its line. ⛔ The text
+// "context deadline exceeded" anywhere else -- a test's own error, an RPC the
+// target made -- is a failure, and used to read as the benign deadline and exit 0
+// (go-fleettools/fuzzrun#33).
+var deadlineLine = regexp.MustCompile(`(?m)^[ \t]*fuzzing process hung or terminated unexpectedly: context deadline exceeded[ \t]*\r?$`)
 
 type result struct {
 	t      target
@@ -231,15 +258,30 @@ func runOne(dir, logs string, t target, fuzzTime string, parallel int) result {
 		return r
 	}
 	defer lf.Close()
-	cmd := exec.Command("go", "test", "-run=^$", "-fuzz=^"+t.name+"$", "-fuzztime="+fuzzTime,
+	// ⛔ `go test` is bounded: -fuzztime is the engine's wish, not a guarantee (a
+	// worker stuck in an input, a build that never ends). Past budget + killGrace
+	// the whole process group is killed -- the test binary and its workers, not
+	// just `go` -- and the target is a TIMEOUT, a failure.
+	ctx := context.Background()
+	budget, bounded := fuzzBudget(fuzzTime)
+	if bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, budget+killGrace)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, "go", "test", "-run=^$", "-fuzz=^"+t.name+"$", "-fuzztime="+fuzzTime,
 		fmt.Sprintf("-parallel=%d", parallel), t.pkg)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stdin = nil
 	cmd.Stdout, cmd.Stderr = lf, lf
+	cmd.SysProcAttr = ownProcessGroup()
+	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+	cmd.WaitDelay = 10 * time.Second
 	start := time.Now()
 	runErr := cmd.Run()
 	r.dur = time.Since(start)
+	timedOut := ctx.Err() != nil
 	if runErr == nil {
 		r.v = vPass
 		return r
@@ -249,7 +291,13 @@ func runOne(dir, logs string, t target, fuzzTime string, parallel int) result {
 		r.note = "log unreadable: " + err.Error()
 		return r
 	}
+	// a crasher found before the kill decides, as it does before the deadline.
 	r.v, r.corpus = classify(string(b), t.pkg)
+	if timedOut && r.v != vCrash {
+		r.v = vTimeout
+		r.note = fmt.Sprintf("killed after %s: -fuzztime %s plus a grace of %s", r.dur.Round(time.Second), fuzzTime, killGrace)
+		return r
+	}
 	if r.v != vCrash {
 		r.note = runErr.Error()
 	}
@@ -260,7 +308,7 @@ func line(r result) string {
 	s := fmt.Sprintf("%s %s %s %s", r.v, r.t.pkg, r.t.name, r.dur.Round(100*time.Millisecond))
 	if r.corpus != "" {
 		s += " " + r.corpus
-	} else if r.v == vFail || r.v == vDeadline {
+	} else if r.v == vFail || r.v == vDeadline || r.v == vTimeout {
 		s += " (" + r.note + "; log " + r.log + ")"
 	}
 	return s
@@ -281,7 +329,8 @@ func summarize(out io.Writer, results []result) error {
 		switch r.v {
 		case vPass:
 			pass++
-		case vFail:
+		case vFail, vTimeout:
+			// a TIMEOUT is a failure for adopt's FAIL count and for the exit code.
 			fail++
 		case vCrash:
 			crash++

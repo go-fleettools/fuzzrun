@@ -7,13 +7,48 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 )
 
-// fuzzrunVersion is the release the generated workflows run.
-const fuzzrunVersion = "v0.10.0"
+// fuzzrunVersion is the release the generated workflows run: THE RELEASE THAT
+// CONTAINS THIS CODE. A binary cannot name the tag it will be given, so the
+// constant is bumped in the same pull request as the change that needs it (this
+// one: v0.11.0 was the latest, the next MINOR below v1 is v0.12.0), and
+// TestPinIsTheBuildVersion refuses a binary built from a release tag whose
+// version differs from the constant. ghrelease tags the merged commit, so a
+// release cut with another number fails that test on the tag's own CI.
+const fuzzrunVersion = "v0.12.0"
+
+// uploadGlob collects the crasher inputs of EVERY package: `go test -fuzz` writes
+// a failing input to <package dir>/testdata/fuzz/<Target>/<hash>, not only to the
+// module root's testdata/fuzz.
+const uploadGlob = "**/testdata/fuzz/**"
+
+// Timeout bounds, see timeoutMinutes. The job gets the time every target can
+// take at worst (budget + the grace after which fuzzrun kills `go test`) over
+// the rounds the targets need at --jobs 2, plus a margin for checkout, setup
+// and the go build of each target.
+const (
+	templateJobs   = 2
+	templateBudget = 3  // minutes, the --time of strictLine
+	timeoutMargin  = 10 // minutes
+	timeoutUnknown = 120
+	timeoutCeiling = 360 // GitHub's own default and maximum for a hosted job
+)
+
+// timeoutMinutes is the job's timeout-minutes for n fuzz targets; n <= 0 (the
+// count is unknown) gives timeoutUnknown.
+func timeoutMinutes(n int) int {
+	if n <= 0 {
+		return timeoutUnknown
+	}
+	rounds := (n + templateJobs - 1) / templateJobs
+	m := rounds*(templateBudget+int(defaultKillGrace/time.Minute)) + timeoutMargin
+	return min(m, timeoutCeiling)
+}
 
 // ⛔ THE FUZZ STEP IS STRICT: ANY NON-ZERO EXIT OF fuzzrun FAILS IT.
 //
@@ -74,8 +109,15 @@ const newComment = strictNote + `#
 # to add a step.
 `
 
-// freshWorkflow is the nightly workflow of a repository that has none.
-const freshWorkflow = `name: fuzz
+// freshTemplate is the nightly workflow of a repository that has none; the two
+// markers are filled by freshWorkflowFor.
+//
+// GOWORK=off is not set here: fuzzrun sets it itself on every `go test` it starts
+// (runOne), so a go.work in the checkout cannot change what is fuzzed, and an
+// env: GOWORK in the workflow would be refused by the audit's env allowlist.
+// CGO_ENABLED is copied from the repository's ci.yml when that file sets it one
+// way everywhere (ciCGO); without one the Go default stands.
+const freshTemplate = `name: fuzz
 # Nightly time-boxed randomized fuzzing. This deliberately does NOT run on pull
 # requests: ` + "`go test -fuzz`" + ` is wall-clock time-boxed and the Go fuzzing engine
 # intermittently exits non-zero with "context deadline exceeded" when a worker does
@@ -87,7 +129,7 @@ const freshWorkflow = `name: fuzz
   workflow_dispatch:
 permissions:
   contents: read
-jobs:
+` + envMarker + `jobs:
   fuzz:
     strategy:
       fail-fast: false
@@ -96,6 +138,7 @@ jobs:
           - { os: ubuntu-latest, arch: amd64 }
           - { os: ubuntu-24.04-arm, arch: arm64 }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: ` + timeoutMarker + `
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
@@ -106,7 +149,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: fuzz-findings-${{ matrix.arch }}
-          path: testdata/fuzz/
+          path: "` + uploadGlob + `"
           if-no-files-found: ignore
       - name: upload the per-target logs
         if: always()
@@ -116,6 +159,44 @@ jobs:
           path: fuzz-logs/
           if-no-files-found: ignore
 `
+
+const (
+	envMarker     = "@@ENV@@"
+	timeoutMarker = "@@TIMEOUT@@"
+)
+
+// freshWorkflowFor renders the template for a module with n fuzz targets; cgo is
+// "0", "1" or "" (not set).
+func freshWorkflowFor(n int, cgo string) string {
+	env := ""
+	if cgo != "" {
+		env = "env:\n  CGO_ENABLED: \"" + cgo + "\"\n"
+	}
+	return strings.NewReplacer(envMarker, env, timeoutMarker, fmt.Sprint(timeoutMinutes(n))).Replace(freshTemplate)
+}
+
+// freshWorkflow is the template for a module whose target count and ci.yml are
+// not known.
+var freshWorkflow = freshWorkflowFor(0, "")
+
+var cgoSetting = regexp.MustCompile(`\bCGO_ENABLED(?:=|:\s*)["']?([01])\b`)
+
+// ciCGO reads the CGO_ENABLED the repository's own ci.yml uses, either written
+// inline (`CGO_ENABLED=0 go build`) or in an env: block. It returns "" when ci.yml
+// is absent, never sets it, or sets it both ways: adopt then writes no value
+// rather than choosing one.
+func ciCGO(dir string) string {
+	// an unreadable ci.yml reads as empty: no value either way.
+	b, _ := os.ReadFile(filepath.Join(dir, ".github", "workflows", "ci.yml"))
+	val := ""
+	for _, m := range cgoSetting.FindAllStringSubmatch(string(b), -1) {
+		if val != "" && val != m[1] {
+			return ""
+		}
+		val = m[1]
+	}
+	return val
+}
 
 var (
 	goTestFuzzRun = regexp.MustCompile(`(?s)^\s*go test\b.*-fuzz`)
@@ -271,7 +352,16 @@ func strictCommand(st *yaml.Node) (string, error) {
 // step per target into the fuzzrun form. It returns the new text and the number
 // of steps replaced (0: nothing to do). The jobs are found by parsing the YAML,
 // under the top-level `jobs:` key only; `gotip test` steps are left alone.
-func rewriteWorkflow(src string) (string, int, error) {
+func rewriteWorkflow(src string) (string, int, error) { return rewriteWorkflowFor(src, 0) }
+
+// rewriteWorkflowFor is rewriteWorkflow for a module with n fuzz targets (n <= 0:
+// unknown), which sizes the timeout-minutes added to a rewritten job. Besides the
+// strict step it brings a workflow whose fuzz step it replaces up to the
+// template (a workflow with nothing to replace is returned untouched): the crasher upload
+// takes every package's testdata/fuzz and runs on failure only, the job gets a
+// timeout-minutes, and the workflow gets `permissions: contents: read` when it
+// has no top-level permissions.
+func rewriteWorkflowFor(src string, targets int) (string, int, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal([]byte(src), &doc); err != nil {
 		return "", 0, err
@@ -279,11 +369,12 @@ func rewriteWorkflow(src string) (string, int, error) {
 	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
 		return "", 0, errors.New("not a workflow: the document is not a mapping")
 	}
-	var jobs *yaml.Node
+	var jobs, jobsKey *yaml.Node
 	top := doc.Content[0]
 	for i := 0; i+1 < len(top.Content); i += 2 {
 		if top.Content[i].Value == "jobs" {
 			jobs = top.Content[i+1]
+			jobsKey = top.Content[i]
 		}
 	}
 	if jobs == nil || jobs.Kind != yaml.MappingNode {
@@ -334,6 +425,12 @@ func rewriteWorkflow(src string) (string, int, error) {
 		if !anyFuzz {
 			continue
 		}
+		// timeout-minutes before the steps key, unless the job has one.
+		if tk, _ := mapGet(job, "timeout-minutes"); tk == nil {
+			if sk, _ := mapGet(job, "steps"); sk != nil && steps.Style&yaml.FlowStyle == 0 && sk.Line-1 < len(lines) {
+				lines[sk.Line-1] = strings.Repeat(" ", sk.Column-1) + "timeout-minutes: " + fmt.Sprint(timeoutMinutes(targets)) + "\n" + lines[sk.Line-1]
+			}
+		}
 		haveLogs := strings.Contains(strings.Join(lines[bs[0].start:jobEnd], ""), "fuzz-logs")
 		inserted := false
 		for _, b := range bs {
@@ -363,18 +460,27 @@ func rewriteWorkflow(src string) (string, int, error) {
 				}
 				edits[b.start] = edit{b.end, txt}
 				lastEnd = b.end
-			case !haveLogs && stepField(b.node, "name") == "upload any fuzz-discovered corpus":
+			case stepField(b.node, "name") == "upload any fuzz-discovered corpus":
 				if b.end <= b.start || b.start < lastEnd {
 					return "", 0, fmt.Errorf("line %d: the step's layout cannot be rewritten: edit it by hand", b.node.Line)
 				}
 				lastEnd = b.end
 				block := strings.Join(lines[b.start:b.end], "")
-				logs := strings.NewReplacer(
-					"upload any fuzz-discovered corpus", "upload the per-target logs",
-					"fuzz-findings", "fuzz-logs",
-					"testdata/fuzz/", "fuzz-logs/",
+				// the crasher upload of the template: every package's testdata/fuzz,
+				// on failure only (a green run has no crasher to keep).
+				up := strings.NewReplacer(
+					"path: testdata/fuzz/\n", "path: \""+uploadGlob+"\"\n",
+					"if: always()\n", "if: failure()\n",
 				).Replace(block)
-				edits[b.start] = edit{b.end, block + logs}
+				if !haveLogs {
+					up += strings.NewReplacer(
+						"upload any fuzz-discovered corpus", "upload the per-target logs",
+						"fuzz-findings", "fuzz-logs",
+						"testdata/fuzz/", "fuzz-logs/",
+						"if: failure()", "if: always()",
+					).Replace(block)
+				}
+				edits[b.start] = edit{b.end, up}
 			}
 		}
 		for i := bs[0].start; i < jobEnd; i++ {
@@ -385,6 +491,11 @@ func rewriteWorkflow(src string) (string, int, error) {
 	}
 	if replaced == 0 {
 		return src, 0, nil
+	}
+	// a workflow with no top-level permissions runs with the repository default
+	// token; the template reads the contents and nothing else.
+	if pk, _ := mapGet(top, "permissions"); pk == nil && jobsKey != nil && jobsKey.Line-1 < len(lines) {
+		lines[jobsKey.Line-1] = "permissions:\n  contents: read\n" + lines[jobsKey.Line-1]
 	}
 	var sb strings.Builder
 	for i := 0; i < len(lines); {
@@ -452,13 +563,13 @@ Exit status: 0 changed (or would change), 1 nothing to change, 2 could not.`,
 			stillBad := false
 			switch {
 			case errors.Is(err, os.ErrNotExist):
-				res = freshWorkflow
+				res = freshWorkflowFor(len(ts), ciCGO(dir))
 				fmt.Fprintf(out, "create %s (%d targets)\n", path, len(ts))
 			case err != nil:
 				return &exitError{2, err}
 			default:
 				var n int
-				res, n, err = rewriteWorkflow(string(b))
+				res, n, err = rewriteWorkflowFor(string(b), len(ts))
 				if err != nil {
 					return &exitError{2, fmt.Errorf("%s: %w", path, err)}
 				}

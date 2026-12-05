@@ -16,6 +16,8 @@ on:
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   fuzz:
     strategy:
@@ -25,6 +27,7 @@ jobs:
           - { os: ubuntu-latest, arch: amd64 }
           - { os: ubuntu-24.04-arm, arch: arm64 }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -35,13 +38,13 @@ jobs:
       # status test, "|| true", continue-on-error): that is a lane that cannot
       # report a crasher. fuzzrun audit refuses it.
       - name: fuzz every target (found by parsing, not listed)
-        run: go run github.com/go-fleettools/fuzzrun@v0.10.0 run --time 3m --jobs 2 --parallel 2 --logs fuzz-logs
+        run: go run github.com/go-fleettools/fuzzrun@v0.12.0 run --time 3m --jobs 2 --parallel 2 --logs fuzz-logs
       - name: upload any fuzz-discovered corpus
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: fuzz-findings-${{ matrix.arch }}
-          path: testdata/fuzz/
+          path: "**/testdata/fuzz/**"
           if-no-files-found: ignore
       - name: upload the per-target logs
         if: always()
