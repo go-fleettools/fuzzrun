@@ -22,7 +22,26 @@ func execute(t *testing.T, args ...string) (string, string, int) {
 	cmd.SetArgs(args)
 	cmd.SetOut(&out)
 	cmd.SetErr(&errb)
-	err := cmd.Execute()
+	// A command that never returns must fail the test, not hang the suite (a
+	// mutant of a wait loop used to be killed only by the 3-minute sweep clock).
+	done := make(chan error, 1)
+	go func() {
+		// a crash behind a removed guard is an assertion naming the arguments,
+		// not a dead test binary that hides every other assertion.
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("%v crashed (%T): a guard's refusal is missing", args, r)
+				done <- errors.New("crashed")
+			}
+		}()
+		done <- cmd.Execute()
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%v did not return within 30s", args)
+	}
 	code := 0
 	if err != nil {
 		var ee *exitError
@@ -98,9 +117,11 @@ func TestParseCrasher(t *testing.T) {
 			t.Errorf("%s: got %q %v, want %q", pkg, got, ok, want)
 		}
 	}
-	if p, ok := parseCrasher("FAIL\texample.com/x\t0.1s\n", "./."); ok {
-		t.Fatalf("no crasher line, got %q", p)
-	}
+	noPanic(t, "no crasher line", func() {
+		if p, ok := parseCrasher("FAIL\texample.com/x\t0.1s\n", "./."); ok {
+			t.Errorf("no crasher line, got %q", p)
+		}
+	})
 }
 
 func TestParseLoadavg(t *testing.T) {
@@ -239,9 +260,29 @@ func TestWaitForLoad(t *testing.T) {
 	}
 	var errb bytes.Buffer
 	var mu sync.Mutex
-	waitForLoad(&errb, &mu, target{"./.", "FuzzA"}, 2)
+	returns(t, func() { waitForLoad(&errb, &mu, target{"./.", "FuzzA"}, 2) })
 	if calls != 4 || !strings.Contains(errb.String(), "waits") {
 		t.Fatalf("calls %d, stderr %q", calls, errb.String())
+	}
+}
+
+// returns fails the test when f does not return within 10s.
+func returns(t *testing.T, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("crashed (%T): a guard's refusal is missing", r)
+			}
+		}()
+		f()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("did not return within 10s")
 	}
 }
 

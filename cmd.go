@@ -46,7 +46,18 @@ const (
 	// its process group. It is a FAILURE (exit 1), never a deadline: a hang is
 	// not the engine's benign wind-down, and a lane must not read it as one.
 	vTimeout verdict = "TIMEOUT"
+	// vNotRun: `go test` exited 0 but the log holds no fuzz execution (the
+	// package builds to nothing under this CGO_ENABLED/GOOS, "no tests to run",
+	// "no fuzz tests to fuzz"). A target that never ran is a FAILURE: reading it
+	// as PASS let a crasher in a `//go:build cgo` file go green.
+	vNotRun verdict = "NOTRUN"
 )
+
+// fuzzExecs matches the engine's progress line with a non-zero execution count.
+var fuzzExecs = regexp.MustCompile(`(?m)^fuzz: elapsed: [^\n]*\bexecs: [1-9][0-9]*`)
+
+// fuzzed reports whether the log shows the fuzzing engine executing inputs.
+func fuzzed(log string) bool { return fuzzExecs.MatchString(log) }
 
 // defaultKillGrace is how long past -fuzztime a `go test` may run (compiling,
 // baseline coverage, winding the workers down) before it is killed.
@@ -134,6 +145,7 @@ func runCmd() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out := cmd.OutOrStdout()
+			defer watchSignals()()
 			if jobs < 1 || parallel < 1 {
 				return &exitError{2, errors.New("--jobs and --parallel must be at least 1")}
 			}
@@ -245,6 +257,9 @@ func waitForLoad(errw io.Writer, mu *sync.Mutex, t target, max float64) {
 	}
 }
 
+// readLog reads a finished target's log; a test seam, for a log that vanished.
+var readLog = os.ReadFile
+
 func runOne(dir, logs string, t target, fuzzTime string, parallel int) result {
 	r := result{t: t, v: vFail}
 	r.log = filepath.Join(logs, strings.ReplaceAll(strings.TrimPrefix(t.pkg, "./"), "/", "_")+"-"+t.name+".log")
@@ -279,16 +294,28 @@ func runOne(dir, logs string, t target, fuzzTime string, parallel int) result {
 	cmd.Cancel = func() error { return killProcessGroup(cmd) }
 	cmd.WaitDelay = 10 * time.Second
 	start := time.Now()
-	runErr := cmd.Run()
+	runErr := cmd.Start()
+	if runErr == nil {
+		registerLive(cmd)
+		runErr = cmd.Wait()
+		unregisterLive(cmd)
+	}
 	r.dur = time.Since(start)
 	timedOut := ctx.Err() != nil
-	if runErr == nil {
-		r.v = vPass
-		return r
-	}
-	b, err := os.ReadFile(r.log)
+	b, err := readLog(r.log)
 	if err != nil {
 		r.note = "log unreadable: " + err.Error()
+		return r
+	}
+	if runErr == nil {
+		// a target that never ran (built to nothing under this CGO setting or
+		// GOOS, no such fuzz test, no execution) exits 0 too: that is not a pass.
+		if !fuzzed(string(b)) {
+			r.v = vNotRun
+			r.note = "the target was asked for but never ran: no fuzz execution in the log"
+			return r
+		}
+		r.v = vPass
 		return r
 	}
 	// a crasher found before the kill decides, as it does before the deadline.
@@ -299,7 +326,7 @@ func runOne(dir, logs string, t target, fuzzTime string, parallel int) result {
 		return r
 	}
 	if r.v != vCrash {
-		r.note = runErr.Error()
+		r.note = fmt.Sprint(runErr)
 	}
 	return r
 }
@@ -308,7 +335,7 @@ func line(r result) string {
 	s := fmt.Sprintf("%s %s %s %s", r.v, r.t.pkg, r.t.name, r.dur.Round(100*time.Millisecond))
 	if r.corpus != "" {
 		s += " " + r.corpus
-	} else if r.v == vFail || r.v == vDeadline || r.v == vTimeout {
+	} else if r.v == vFail || r.v == vDeadline || r.v == vTimeout || r.v == vNotRun {
 		s += " (" + r.note + "; log " + r.log + ")"
 	}
 	return s
@@ -329,8 +356,8 @@ func summarize(out io.Writer, results []result) error {
 		switch r.v {
 		case vPass:
 			pass++
-		case vFail, vTimeout:
-			// a TIMEOUT is a failure for adopt's FAIL count and for the exit code.
+		case vFail, vTimeout, vNotRun:
+			// a TIMEOUT or a NOTRUN is a failure for adopt's FAIL count and for the exit code.
 			fail++
 		case vCrash:
 			crash++

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,7 +40,7 @@ func TestRewriteTolerantV050(t *testing.T) {
 	}
 	for _, want := range []string{
 		"run: " + strictLine,
-		"permissions:\n  contents: read\njobs:",
+		"    permissions:\n      contents: read\n",
 		"timeout-minutes: " + strconv.Itoa(timeoutMinutes(9)),
 		`path: "` + uploadGlob + `"`,
 		"fuzz-logs-${{ matrix.arch }}",
@@ -67,7 +68,7 @@ func TestRewriteTolerantV050(t *testing.T) {
 	for _, s := range doc.Jobs["fuzz"].Steps {
 		ifs[s.Name] = s.If
 	}
-	if ifs["upload any fuzz-discovered corpus"] != "failure()" || ifs["upload the per-target logs"] != "always()" {
+	if ifs["upload any fuzz-discovered corpus"] != "failure() || cancelled()" || ifs["upload the per-target logs"] != "always()" {
 		t.Errorf("upload conditions: %v", ifs)
 	}
 	if again, n, err := rewriteWorkflowFor(got, 9); err != nil || n != 0 || again != got {
@@ -79,7 +80,7 @@ func TestRewriteTolerantV050(t *testing.T) {
 // already strict means nothing to do (exit 1 of `workflow`): the bounds are not
 // retrofitted, and the file is returned byte for byte.
 func TestRewriteLeavesAnAlreadyStrictWorkflow(t *testing.T) {
-	src := strings.Replace(readFile(t, "testdata/workflow/floats-strict.yml"), "permissions:\n  contents: read\n", "", 1)
+	src := strings.Replace(readFile(t, "testdata/workflow/floats-strict.yml"), "    permissions:\n      contents: read\n", "", 1)
 	got, n, err := rewriteWorkflowFor(src, 0)
 	if err != nil || n != 0 || got != src {
 		t.Fatalf("n=%d err=%v changed=%v", n, err, got != src)
@@ -109,8 +110,8 @@ func TestTimeoutMinutes(t *testing.T) {
 }
 
 func TestFreshWorkflowFor(t *testing.T) {
-	got := freshWorkflowFor(4, "0")
-	for _, want := range []string{"permissions:\n  contents: read", "timeout-minutes: " + strconv.Itoa(timeoutMinutes(4)), "CGO_ENABLED: \"0\"", "fuzzrun@" + fuzzrunVersion + " run", uploadGlob} {
+	got := freshWorkflowFor(4)
+	for _, want := range []string{"    permissions:\n      contents: read", "timeout-minutes: " + strconv.Itoa(timeoutMinutes(4)), "if: failure() || cancelled()", "fuzzrun@" + fuzzrunVersion + " run", uploadGlob} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q:\n%s", want, got)
 		}
@@ -118,8 +119,11 @@ func TestFreshWorkflowFor(t *testing.T) {
 	if strings.Contains(got, "@@") {
 		t.Errorf("a marker survived:\n%s", got)
 	}
-	if strings.Contains(freshWorkflowFor(4, ""), "CGO_ENABLED") {
-		t.Error("CGO_ENABLED written without a value")
+	if strings.Contains(got, "CGO_ENABLED") {
+		t.Error("CGO_ENABLED written: it is never copied from ci.yml")
+	}
+	if strings.Contains(got, "\npermissions:") {
+		t.Error("a top-level permissions: written: it narrows every job of the file")
 	}
 	if f := mustFindings(got); len(f) != 0 {
 		t.Errorf("the audit refuses the generated workflow: %v", f)
@@ -127,26 +131,6 @@ func TestFreshWorkflowFor(t *testing.T) {
 	var v any
 	if err := yaml.Unmarshal([]byte(got), &v); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestCICGO(t *testing.T) {
-	d := t.TempDir()
-	if got := ciCGO(d); got != "" {
-		t.Errorf("no ci.yml: %q", got)
-	}
-	ci := filepath.Join(d, ".github", "workflows", "ci.yml")
-	for _, c := range []struct{ src, want string }{
-		{"steps:\n  - run: CGO_ENABLED=0 go build ./...\n", "0"},
-		{"env:\n  CGO_ENABLED: \"1\"\n", "1"},
-		{"env:\n  CGO_ENABLED: 0\n", "0"},
-		{"steps:\n  - run: CGO_ENABLED=0 go build\n  - run: CGO_ENABLED=1 go test\n", ""},
-		{"steps:\n  - run: go test\n", ""},
-	} {
-		write(t, ci, c.src)
-		if got := ciCGO(d); got != c.want {
-			t.Errorf("%q: got %q, want %q", c.src, got, c.want)
-		}
 	}
 }
 
@@ -159,17 +143,107 @@ func TestPinIsTheBuildVersion(t *testing.T) {
 	if !strings.Contains(strictLine, "@"+fuzzrunVersion+" ") {
 		t.Fatalf("strictLine does not carry the pin: %s", strictLine)
 	}
-	tag := ""
+	tags, err := releaseTags()
+	if err != nil || len(tags) == 0 {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("CI must see the tags (checkout fetch-depth: 0): %d tags, err %v", len(tags), err)
+		}
+		t.Skipf("no tag readable here: %v", err)
+	}
+	if err := checkPin(fuzzrunVersion, tags, headTags()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// releaseTags lists the vMAJOR.MINOR.PATCH tags of the clone.
+func releaseTags() ([]string, error) {
+	out, err := exec.Command("git", "tag", "--list", "v*").Output()
+	if err != nil {
+		return nil, err
+	}
+	var tags []string
+	for _, f := range strings.Fields(string(out)) {
+		if _, ok := semverParts(f); ok {
+			tags = append(tags, f)
+		}
+	}
+	return tags, nil
+}
+
+// headTags lists the release tags that point at HEAD.
+func headTags() []string {
+	var tags []string
 	if os.Getenv("GITHUB_REF_TYPE") == "tag" {
-		tag = os.Getenv("GITHUB_REF_NAME")
-	} else if out, err := exec.Command("git", "describe", "--exact-match", "--tags", "HEAD").Output(); err == nil {
-		tag = strings.TrimSpace(string(out))
+		tags = append(tags, os.Getenv("GITHUB_REF_NAME"))
 	}
-	if !strings.HasPrefix(tag, "v") {
-		t.Skip("HEAD is not a release tag")
+	if out, err := exec.Command("git", "tag", "--points-at", "HEAD", "--list", "v*").Output(); err == nil {
+		tags = append(tags, strings.Fields(string(out))...)
 	}
-	if tag != fuzzrunVersion {
-		t.Fatalf("built from tag %s but the template pins %s", tag, fuzzrunVersion)
+	return tags
+}
+
+func semverParts(v string) ([3]int, bool) {
+	var p [3]int
+	f := strings.Split(strings.TrimPrefix(v, "v"), ".")
+	if !strings.HasPrefix(v, "v") || len(f) != 3 {
+		return p, false
+	}
+	for i := range f {
+		n, err := strconv.Atoi(f[i])
+		if err != nil || n < 0 {
+			return p, false
+		}
+		p[i] = n
+	}
+	return p, true
+}
+
+func semverLess(a, b string) bool {
+	pa, _ := semverParts(a)
+	pb, _ := semverParts(b)
+	for i := range pa {
+		if pa[i] != pb[i] {
+			return pa[i] < pb[i]
+		}
+	}
+	return false
+}
+
+// checkPin: at a tagged commit the pin is that tag; anywhere else it is the
+// release this change will become, so it is above every existing tag.
+func checkPin(pin string, tags, atHead []string) error {
+	for _, h := range atHead {
+		if _, ok := semverParts(h); ok {
+			if h != pin {
+				return fmt.Errorf("built from tag %s but the template pins %s", h, pin)
+			}
+			return nil
+		}
+	}
+	for _, tg := range tags {
+		if !semverLess(tg, pin) {
+			return fmt.Errorf("the template pins %s, not above the existing tag %s", pin, tg)
+		}
+	}
+	return nil
+}
+
+func TestCheckPin(t *testing.T) {
+	tags := []string{"v0.2.0", "v0.11.0", "v0.9.0"}
+	for _, c := range []struct {
+		name, pin string
+		head      []string
+		ok        bool
+	}{
+		{"above the highest, untagged", "v0.12.0", nil, true},
+		{"equal to the highest, untagged", "v0.11.0", nil, false},
+		{"below the highest (lexical trap)", "v0.9.1", nil, false},
+		{"at a tag, equal", "v0.11.0", []string{"v0.11.0"}, true},
+		{"at a tag, different", "v0.12.0", []string{"v0.11.0"}, false},
+	} {
+		if err := checkPin(c.pin, tags, c.head); (err == nil) != c.ok {
+			t.Errorf("%s: err=%v", c.name, err)
+		}
 	}
 }
 
@@ -185,9 +259,11 @@ func TestClassifyDeadlineLineOnly(t *testing.T) {
 		{"a different error", "fuzzing process hung or terminated unexpectedly: exit status 2\n", vFail},
 		{"crasher wins", "    fuzzing process hung or terminated unexpectedly: context deadline exceeded\nFailing input written to testdata/fuzz/FuzzX/abc\n", vCrash},
 	} {
-		if got, _ := classify(c.out, "./."); got != c.want {
-			t.Errorf("%s: got %s, want %s", c.name, got, c.want)
-		}
+		noPanic(t, c.name, func() {
+			if got, _ := classify(c.out, "./."); got != c.want {
+				t.Errorf("%s: got %s, want %s", c.name, got, c.want)
+			}
+		})
 	}
 }
 
@@ -238,7 +314,7 @@ func TestRunOneKillsAHungGoTest(t *testing.T) {
 	defer func() { killGrace = old }()
 
 	start := time.Now()
-	r := runOne(t.TempDir(), t.TempDir(), target{pkg: "./.", name: "FuzzHang"}, "1s", 2)
+	r := runOneSafe(t, t.TempDir(), t.TempDir(), target{pkg: "./.", name: "FuzzHang"}, "1s", 2)
 	if r.v != vTimeout {
 		t.Fatalf("verdict %s (%s), want TIMEOUT", r.v, r.note)
 	}
@@ -272,7 +348,7 @@ func TestRunOneCrasherBeatsTimeout(t *testing.T) {
 	old := killGrace
 	killGrace = 300 * time.Millisecond
 	defer func() { killGrace = old }()
-	r := runOne(t.TempDir(), t.TempDir(), target{pkg: "./.", name: "FuzzHang"}, "1s", 2)
+	r := runOneSafe(t, t.TempDir(), t.TempDir(), target{pkg: "./.", name: "FuzzHang"}, "1s", 2)
 	if r.v != vCrash {
 		t.Fatalf("verdict %s (%s), want CRASH", r.v, r.note)
 	}

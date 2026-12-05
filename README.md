@@ -51,6 +51,13 @@ fuzzrun run [--dir .] [--time 10m] [--jobs 3] [--parallel 2] \
   after the start, the whole process group (the test binary and its workers) is
   killed and the target is a `TIMEOUT`, which counts as a failure and exits 1,
   never as a deadline. A crasher already printed wins over the timeout.
+  On Windows the tree is killed with `taskkill /T /F` (not exercised by the test
+  suite, which has no Windows runner for it).
+- A target that never ran (the log shows no fuzz execution: a `//go:build cgo`
+  target under `CGO_ENABLED=0`, no tests to run) is `NOTRUN`: a failure, exit 1,
+  never `PASS`.
+- `SIGINT` / `SIGTERM` kill every live process group, then fuzzrun exits 130 /
+  143.
 - Any other failing exit is a `FAIL` with the log to read.
 
 Summary:
@@ -266,11 +273,14 @@ Rewrites `.github/workflows/fuzz.yml` into the form of go-simd/floats#66 with a
 **strict** step (`fuzzrun@v0.12.0`, the release that carries the template: the
 pin is a constant that a test compares to the release tag; no `set +e`, no
 status test: any non-zero exit is red; the deadline is exit 0), the crasher
-uploaded `if: failure()` from **every** package (`**/testdata/fuzz/**`, since
+uploaded `if: failure() || cancelled()` from **every** package (`**/testdata/fuzz/**`, since
 `go test -fuzz` writes it under the target's package) and the per-target logs
 `if: always()`. A rewritten job also gets a `timeout-minutes` sized from the
-number of targets (a bound for the job, not a verdict), and a workflow with no
-top-level `permissions:` gets `contents: read`; this upgrades the tolerant
+number of targets (a bound for the job, not a verdict), and the fuzz job gets
+`permissions: contents: read` of its own when the workflow's top level is absent
+or wide (`write-all`, `contents: write`); an existing top-level `permissions:` is
+never touched and other jobs are never narrowed. The audit refuses a crasher or
+logs upload with a missing or wrong `if:`. This upgrades the tolerant
 `fuzzrun@v0.5.0` form (`set +e`, `-ge 2`) of go-webp/webp#8, kramdown#19,
 go-numerics/special#116 and odf#24. Every job fuzzing with one `go test -fuzz`
 step per target gets that one `fuzzrun run` step, and a `fuzzrun run` step the
@@ -285,8 +295,13 @@ prints it as `still NOT STRICT`. A job-level `continue-on-error` is reported by
 `audit`, not rewritten. The result is re-parsed before it is written, and
 `--write` refuses a symlinked `.github`, `workflows` or `fuzz.yml`. Jobs are
 found by parsing the YAML under the top-level `jobs:` key. With no `fuzz.yml`, a
-nightly one is created (`permissions: contents: read`, no persisted credentials,
-`CGO_ENABLED` copied from the repository's own `ci.yml` when it sets one).
+nightly one is created (job-level `permissions: contents: read`, no persisted
+credentials). `CGO_ENABLED` is not copied from the repository's `ci.yml`: text
+scraped from another workflow is not a fact about this one, and a wrong copy
+silently excluded `//go:build cgo` targets; a target that did not run is now
+`NOTRUN` and red (see `run`). A key after `steps:` or after `jobs:` is kept byte
+for byte, CRLF files stay CRLF, and the rewrite is refused (exit `2`, nothing
+written) if any key of the original would be missing from the result.
 Limit: the workflow runs the module's own code with `GOWORK=off`; a `go.work`
 workspace is not exercised (fuzzrun#32).
 Without `--write` it only says what would change. Exit `0` changed, `1` nothing

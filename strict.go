@@ -543,6 +543,47 @@ func defaultShell(n *yaml.Node) string {
 	return ""
 }
 
+// isUpload: the step is actions/upload-artifact.
+func isUpload(st *yaml.Node) bool {
+	_, u := mapGet(st, "uses")
+	return u != nil && strings.HasPrefix(strings.TrimSpace(u.Value), "actions/upload-artifact")
+}
+
+// uploadPath is the with.path of an upload step ("" when absent).
+func uploadPath(st *yaml.Node) string {
+	_, w := mapGet(st, "with")
+	_, p := mapGet(w, "path")
+	if p == nil {
+		return ""
+	}
+	return p.Value
+}
+
+// uploadIfProblem: an upload of a crasher must run when the job failed or was
+// cancelled (the job timeout cancels it): `if:` absent, or without both
+// failure() and cancelled() (or always()), skips it on exactly the run that has
+// a crasher to keep. An upload of the logs must run always.
+func uploadIfProblem(st *yaml.Node) string {
+	p := uploadPath(st)
+	_, v := mapGet(st, "if")
+	s := ""
+	if v != nil {
+		s = exprText(v)
+	}
+	always := strings.Contains(s, "always()")
+	switch {
+	case strings.Contains(p, "testdata/fuzz"):
+		if !always && !(strings.Contains(s, "failure()") && strings.Contains(s, "cancelled()") && !strings.Contains(s, "&&")) {
+			return "the crasher upload (path " + p + ") must have `if: failure() || cancelled()` or `if: always()`: without it a failed or timed-out run does not upload the crasher"
+		}
+	case strings.Contains(p, "fuzz-logs"):
+		if !always {
+			return "the logs upload (path " + p + ") must have `if: always()`"
+		}
+	}
+	return ""
+}
+
 // scanFindings is toleranceFindingsIn for a caller that cannot read the
 // repository's go.mod (the scan, the generator): the go tool forms are then not
 // strict, because the program they run is not known.
@@ -564,7 +605,23 @@ func jobScripts(script string, combos []combination, exact bool) []string {
 
 // toleranceFindingsIn parses one workflow and returns its non-strict fuzz steps;
 // tc judges the go.mod that a `go tool` step runs under (nil: not readable).
-func toleranceFindingsIn(src []byte, tc toolChecker) ([]finding, error) {
+func toleranceFindingsIn(src []byte, tc toolChecker) (fs []finding, err error) {
+	guarded(&err, "the workflow audit", func() { fs, err = toleranceFindingsRaw(src, tc) })
+	return fs, err
+}
+
+// guarded runs f and turns a panic into *errp: the workflow is untrusted input,
+// and a shape the guards did not foresee must be an error, not a crash.
+func guarded(errp *error, what string, f func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			*errp = fmt.Errorf("internal error in %s: %v", what, r)
+		}
+	}()
+	f()
+}
+
+func toleranceFindingsRaw(src []byte, tc toolChecker) ([]finding, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(src, &doc); err != nil {
 		return nil, err
@@ -687,6 +744,16 @@ func toleranceFindingsIn(src []byte, tc toolChecker) ([]finding, error) {
 			}
 		}
 		if jobFuzz {
+			for _, st := range steps.Content {
+				st = resolve(st)
+				if !isUpload(st) {
+					continue
+				}
+				if why := uploadIfProblem(st); why != "" {
+					k, _ := mapGet(st, "uses")
+					out = append(out, finding{k.Line, "job " + jname + ": " + why})
+				}
+			}
 			if k, v := mapGet(job, "continue-on-error"); coeTolerant(v) {
 				out = append(out, finding{k.Line, "job " + jname + ": continue-on-error on a job that fuzzes: no step of it can fail it"})
 			}

@@ -16,8 +16,6 @@ on:
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
-permissions:
-  contents: read
 jobs:
   fuzz:
     strategy:
@@ -27,6 +25,8 @@ jobs:
           - { os: ubuntu-latest, arch: amd64 }
           - { os: ubuntu-24.04-arm, arch: arm64 }
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
@@ -40,7 +40,7 @@ jobs:
       - name: fuzz every target (found by parsing, not listed)
         run: go run github.com/go-fleettools/fuzzrun@v0.12.0 run --time 3m --jobs 2 --parallel 2 --logs fuzz-logs
       - name: upload any fuzz-discovered corpus
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: fuzz-findings-${{ matrix.arch }}

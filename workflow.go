@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -115,8 +117,9 @@ const newComment = strictNote + `#
 // GOWORK=off is not set here: fuzzrun sets it itself on every `go test` it starts
 // (runOne), so a go.work in the checkout cannot change what is fuzzed, and an
 // env: GOWORK in the workflow would be refused by the audit's env allowlist.
-// CGO_ENABLED is copied from the repository's ci.yml when that file sets it one
-// way everywhere (ciCGO); without one the Go default stands.
+// CGO_ENABLED is NOT set: a value copied from ci.yml text (a lone cross-compile
+// line, a comment) made a `//go:build cgo` target build to nothing and PASS. A
+// target that never ran is a failure in runOne (vNotRun) whatever the setting.
 const freshTemplate = `name: fuzz
 # Nightly time-boxed randomized fuzzing. This deliberately does NOT run on pull
 # requests: ` + "`go test -fuzz`" + ` is wall-clock time-boxed and the Go fuzzing engine
@@ -127,10 +130,10 @@ const freshTemplate = `name: fuzz
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
-permissions:
-  contents: read
-` + envMarker + `jobs:
+jobs:
   fuzz:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -145,7 +148,7 @@ permissions:
       - uses: actions/setup-go@v7
         with: { go-version: '1.27.4' }
 ` + fuzzStepText + `      - name: upload any fuzz-discovered corpus
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: fuzz-findings-${{ matrix.arch }}
@@ -160,43 +163,15 @@ permissions:
           if-no-files-found: ignore
 `
 
-const (
-	envMarker     = "@@ENV@@"
-	timeoutMarker = "@@TIMEOUT@@"
-)
+const timeoutMarker = "@@TIMEOUT@@"
 
-// freshWorkflowFor renders the template for a module with n fuzz targets; cgo is
-// "0", "1" or "" (not set).
-func freshWorkflowFor(n int, cgo string) string {
-	env := ""
-	if cgo != "" {
-		env = "env:\n  CGO_ENABLED: \"" + cgo + "\"\n"
-	}
-	return strings.NewReplacer(envMarker, env, timeoutMarker, fmt.Sprint(timeoutMinutes(n))).Replace(freshTemplate)
+// freshWorkflowFor renders the template for a module with n fuzz targets.
+func freshWorkflowFor(n int) string {
+	return strings.NewReplacer(timeoutMarker, fmt.Sprint(timeoutMinutes(n))).Replace(freshTemplate)
 }
 
-// freshWorkflow is the template for a module whose target count and ci.yml are
-// not known.
-var freshWorkflow = freshWorkflowFor(0, "")
-
-var cgoSetting = regexp.MustCompile(`\bCGO_ENABLED(?:=|:\s*)["']?([01])\b`)
-
-// ciCGO reads the CGO_ENABLED the repository's own ci.yml uses, either written
-// inline (`CGO_ENABLED=0 go build`) or in an env: block. It returns "" when ci.yml
-// is absent, never sets it, or sets it both ways: adopt then writes no value
-// rather than choosing one.
-func ciCGO(dir string) string {
-	// an unreadable ci.yml reads as empty: no value either way.
-	b, _ := os.ReadFile(filepath.Join(dir, ".github", "workflows", "ci.yml"))
-	val := ""
-	for _, m := range cgoSetting.FindAllStringSubmatch(string(b), -1) {
-		if val != "" && val != m[1] {
-			return ""
-		}
-		val = m[1]
-	}
-	return val
-}
+// freshWorkflow is the template for a module whose target count is not known.
+var freshWorkflow = freshWorkflowFor(0)
 
 var (
 	goTestFuzzRun = regexp.MustCompile(`(?s)^\s*go test\b.*-fuzz`)
@@ -299,7 +274,7 @@ func rebuildStep(lines []string, st *yaml.Node, end int, cmd string, rename bool
 		if i+2 < len(st.Content) {
 			e = st.Content[i+2].Line - 1
 		}
-		if s < st.Line-1 || e <= s || e > end {
+		if e <= s || e > end {
 			return "", fmt.Errorf("line %d: the step's layout cannot be rewritten: edit it by hand", st.Line)
 		}
 		switch {
@@ -316,6 +291,12 @@ func rebuildStep(lines []string, st *yaml.Node, end int, cmd string, rename bool
 	} else {
 		chunks = append(chunks, []string{kpad + "run: " + cmd + "\n"})
 	}
+	return joinChunks(chunks, indent), nil
+}
+
+// joinChunks writes the chunks of a step, the first line of the first one
+// carrying the `- ` of the sequence entry at indent.
+func joinChunks(chunks [][]string, indent int) string {
 	var sb strings.Builder
 	for ci, c := range chunks {
 		for li, l := range c {
@@ -328,7 +309,197 @@ func rebuildStep(lines []string, st *yaml.Node, end int, cmd string, rename bool
 			}
 		}
 	}
-	return sb.String(), nil
+	return sb.String()
+}
+
+// patchStep writes the step st (block mapping at lines[st.Line-1:end]) again
+// with the step keys in top and the with: keys in with set to the given one-line
+// values (replaced when present, added when not). Every other key is kept as it
+// was. A flow-style step or with: that needs a change is an error, not a guess.
+func patchStep(lines []string, st *yaml.Node, end int, top, with map[string]string) (string, error) {
+	if st.Kind != yaml.MappingNode || st.Style&yaml.FlowStyle != 0 || len(st.Content) == 0 {
+		return "", fmt.Errorf("line %d: a step in flow style cannot be rewritten: edit it by hand", st.Line)
+	}
+	first := lines[st.Line-1]
+	trim := strings.TrimLeft(first, " ")
+	if !strings.HasPrefix(trim, "- ") || st.Content[0].Line != st.Line {
+		return "", fmt.Errorf("line %d: the step does not start with `- key:`: edit it by hand", st.Line)
+	}
+	indent := len(first) - len(trim)
+	kpad := strings.Repeat(" ", st.Content[0].Column-1)
+	var chunks [][]string
+	seen := map[string]bool{}
+	withSeen := false
+	for i := 0; i+1 < len(st.Content); i += 2 {
+		k := st.Content[i]
+		s, e := k.Line-1, end
+		if i+2 < len(st.Content) {
+			e = st.Content[i+2].Line - 1
+		}
+		if s < st.Line-1 || e <= s || e > end {
+			return "", fmt.Errorf("line %d: the step's layout cannot be rewritten: edit it by hand", st.Line)
+		}
+		if v, ok := top[k.Value]; ok {
+			seen[k.Value] = true
+			chunks = append(chunks, []string{kpad + k.Value + ": " + v + "\n"})
+			continue
+		}
+		if k.Value == "with" && len(with) > 0 {
+			withSeen = true
+			c, err := patchWith(lines[s:e], st.Content[i+1], s, with)
+			if err != nil {
+				return "", err
+			}
+			chunks = append(chunks, c)
+			continue
+		}
+		chunks = append(chunks, lines[s:e])
+	}
+	for _, key := range sortedKeys(top) {
+		if !seen[key] {
+			chunks = append(chunks, []string{kpad + key + ": " + top[key] + "\n"})
+		}
+	}
+	if !withSeen && len(with) > 0 {
+		c := []string{kpad + "with:\n"}
+		for _, key := range sortedKeys(with) {
+			c = append(c, kpad+"  "+key+": "+with[key]+"\n")
+		}
+		chunks = append(chunks, c)
+	}
+	return joinChunks(chunks, indent), nil
+}
+
+// patchWith is patchStep for the with: key: chunk holds its lines, which start at
+// lines[base].
+func patchWith(chunk []string, w *yaml.Node, base int, set map[string]string) ([]string, error) {
+	if w.Kind != yaml.MappingNode || w.Style&yaml.FlowStyle != 0 || len(w.Content) == 0 || w.Content[0].Line-1 <= base {
+		return nil, fmt.Errorf("line %d: the with: of the step cannot be rewritten (flow style, empty or inline): edit it by hand", w.Line)
+	}
+	cpad := strings.Repeat(" ", w.Content[0].Column-1)
+	out := append([]string(nil), chunk[:w.Content[0].Line-1-base]...)
+	seen := map[string]bool{}
+	for i := 0; i+1 < len(w.Content); i += 2 {
+		k := w.Content[i]
+		s, e := k.Line-1-base, len(chunk)
+		if i+2 < len(w.Content) {
+			e = w.Content[i+2].Line - 1 - base
+		}
+		if s < 0 || e <= s || e > len(chunk) {
+			return nil, fmt.Errorf("line %d: the with: of the step cannot be rewritten: edit it by hand", w.Line)
+		}
+		if v, ok := set[k.Value]; ok {
+			seen[k.Value] = true
+			out = append(out, cpad+k.Value+": "+v+"\n")
+			continue
+		}
+		out = append(out, chunk[s:e]...)
+	}
+	for _, key := range sortedKeys(set) {
+		if !seen[key] {
+			out = append(out, cpad+key+": "+set[key]+"\n")
+		}
+	}
+	return out, nil
+}
+
+func sortedKeys(m map[string]string) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+// stepBlockEnd is the line index where the last step of a job stops: the first
+// line after it that is indented less than the step's `- ` (a job key written
+// after steps:, or a top-level key after jobs:). A block scalar cannot hold a
+// line indented less than its key, so this never cuts a step short.
+func stepBlockEnd(lines []string, st *yaml.Node, limit int) int {
+	first := lines[st.Line-1]
+	dash := len(first) - len(strings.TrimLeft(first, " "))
+	for i := st.Line; i < limit && i < len(lines); i++ {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			continue
+		}
+		ind := len(lines[i]) - len(strings.TrimLeft(lines[i], " "))
+		if ind < dash || (ind == dash && !strings.HasPrefix(t, "- ")) {
+			return i
+		}
+	}
+	return limit
+}
+
+// widePermissions: the workflow's top-level permissions give a job that has none
+// of its own more than the contents read the fuzz job needs.
+func widePermissions(top *yaml.Node) bool {
+	pk, pv := mapGet(top, "permissions")
+	switch {
+	case pk == nil:
+		return true
+	case pv.Kind == yaml.ScalarNode:
+		return strings.TrimSpace(pv.Value) == "write-all"
+	}
+	_, c := mapGet(pv, "contents")
+	return c != nil && strings.TrimSpace(c.Value) == "write"
+}
+
+// keyPaths lists the keys of a workflow that a rewrite must not lose: the
+// top-level keys, every job, and every key of every job.
+func keyPaths(src string) ([]string, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(src), &doc); err != nil {
+		return nil, err
+	}
+	var out []string
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, nil
+	}
+	top := doc.Content[0]
+	for i := 0; i+1 < len(top.Content); i += 2 {
+		out = append(out, top.Content[i].Value)
+		if top.Content[i].Value != "jobs" || top.Content[i+1].Kind != yaml.MappingNode {
+			continue
+		}
+		jobs := top.Content[i+1]
+		for j := 0; j+1 < len(jobs.Content); j += 2 {
+			id := "jobs." + jobs.Content[j].Value
+			out = append(out, id)
+			if job := resolve(jobs.Content[j+1]); job != nil && job.Kind == yaml.MappingNode {
+				for k := 0; k+1 < len(job.Content); k += 2 {
+					out = append(out, id+"."+job.Content[k].Value)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// checkKeys is lostKey, replaceable by a test that needs the refusal itself.
+var checkKeys = lostKey
+
+// lostKey returns the first key of before that after no longer has, or "".
+func lostKey(before, after string) (string, error) {
+	b, err := keyPaths(before)
+	if err != nil {
+		return "", err
+	}
+	a, err := keyPaths(after)
+	if err != nil {
+		return "", err
+	}
+	have := map[string]bool{}
+	for _, p := range a {
+		have[p] = true
+	}
+	for _, p := range b {
+		if !have[p] {
+			return p, nil
+		}
+	}
+	return "", nil
 }
 
 // strictCommand is the run: that replaces step st.
@@ -362,6 +533,39 @@ func rewriteWorkflow(src string) (string, int, error) { return rewriteWorkflowFo
 // timeout-minutes, and the workflow gets `permissions: contents: read` when it
 // has no top-level permissions.
 func rewriteWorkflowFor(src string, targets int) (string, int, error) {
+	if !strings.Contains(src, "\r\n") {
+		return rewriteLF(src, targets)
+	}
+	// a CRLF file is rewritten as LF and written back as CRLF, so the text added
+	// has the file's own line endings; a file with both is refused.
+	if strings.Count(src, "\r\n") != strings.Count(src, "\n") {
+		return "", 0, errors.New("the file mixes LF and CRLF line endings: make them one, or edit it by hand")
+	}
+	res, n, err := rewriteLF(strings.ReplaceAll(src, "\r\n", "\n"), targets)
+	if err != nil || n == 0 {
+		// nothing to replace: the file comes back untouched, with its own endings.
+		if err != nil {
+			return "", 0, err
+		}
+		return src, 0, nil
+	}
+	return strings.ReplaceAll(res, "\n", "\r\n"), n, nil
+}
+
+// badRange: the step's lines [start, end) are empty or backwards, or begin
+// before the previous edit ended.
+func badRange(start, end, lastEnd int) bool {
+	return end <= start || start < lastEnd
+}
+
+// rewriteLF rewrites an LF workflow; a crash on an input shape the guards did
+// not foresee is an error (exit 2), not a dead process half-way through --write.
+func rewriteLF(src string, targets int) (out string, n int, err error) {
+	guarded(&err, "the workflow rewrite", func() { out, n, err = rewriteLFRaw(src, targets) })
+	return out, n, err
+}
+
+func rewriteLFRaw(src string, targets int) (string, int, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal([]byte(src), &doc); err != nil {
 		return "", 0, err
@@ -369,12 +573,11 @@ func rewriteWorkflowFor(src string, targets int) (string, int, error) {
 	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
 		return "", 0, errors.New("not a workflow: the document is not a mapping")
 	}
-	var jobs, jobsKey *yaml.Node
+	var jobs *yaml.Node
 	top := doc.Content[0]
 	for i := 0; i+1 < len(top.Content); i += 2 {
 		if top.Content[i].Value == "jobs" {
 			jobs = top.Content[i+1]
-			jobsKey = top.Content[i]
 		}
 	}
 	if jobs == nil || jobs.Kind != yaml.MappingNode {
@@ -412,6 +615,11 @@ func rewriteWorkflowFor(src string, targets int) (string, int, error) {
 			end := jobEnd
 			if si+1 < len(steps.Content) {
 				end = steps.Content[si+1].Line - 1
+			} else {
+				// ⛔ the last step stops where its own text stops: the job keys
+				// written after steps: (permissions:, if:, env:) and the top-level
+				// keys after jobs: are not part of it and are kept byte for byte.
+				end = stepBlockEnd(lines, st, jobEnd)
 			}
 			// blank lines and comments before the next step belong to it.
 			for end > st.Line && (strings.TrimSpace(lines[end-1]) == "" || strings.HasPrefix(strings.TrimSpace(lines[end-1]), "#")) {
@@ -431,14 +639,21 @@ func rewriteWorkflowFor(src string, targets int) (string, int, error) {
 				lines[sk.Line-1] = strings.Repeat(" ", sk.Column-1) + "timeout-minutes: " + fmt.Sprint(timeoutMinutes(targets)) + "\n" + lines[sk.Line-1]
 			}
 		}
-		haveLogs := strings.Contains(strings.Join(lines[bs[0].start:jobEnd], ""), "fuzz-logs")
+		// a logs upload is a step that UPLOADS fuzz-logs: the fuzz command's own
+		// `--logs fuzz-logs` argument is not one.
+		haveLogs, logsAdded := false, false
+		for _, b := range bs {
+			if isUpload(b.node) && strings.Contains(uploadPath(b.node), "fuzz-logs") {
+				haveLogs = true
+			}
+		}
 		inserted := false
 		for _, b := range bs {
 			switch {
 			case needsRewrite(b.node):
 				// an empty or backwards range, or one overlapping the previous edit,
 				// would never advance the emit loop below: refuse it (exit 2).
-				if b.end <= b.start || b.start < lastEnd {
+				if badRange(b.start, b.end, lastEnd) {
 					return "", 0, fmt.Errorf("line %d: the step's layout cannot be rewritten (a flow-style or one-line steps list?): edit it by hand", b.node.Line)
 				}
 				replaced++
@@ -460,30 +675,67 @@ func rewriteWorkflowFor(src string, targets int) (string, int, error) {
 				}
 				edits[b.start] = edit{b.end, txt}
 				lastEnd = b.end
-			case stepField(b.node, "name") == "upload any fuzz-discovered corpus":
-				if b.end <= b.start || b.start < lastEnd {
+			case isUpload(b.node) && (strings.Contains(uploadPath(b.node), "testdata/fuzz") || strings.Contains(uploadPath(b.node), "fuzz-logs")):
+				// found by what it uploads, not by its name: any crasher upload runs
+				// on failure or cancellation (the job timeout cancels), any logs
+				// upload always.
+				if badRange(b.start, b.end, lastEnd) {
 					return "", 0, fmt.Errorf("line %d: the step's layout cannot be rewritten: edit it by hand", b.node.Line)
 				}
 				lastEnd = b.end
-				block := strings.Join(lines[b.start:b.end], "")
-				// the crasher upload of the template: every package's testdata/fuzz,
-				// on failure only (a green run has no crasher to keep).
-				up := strings.NewReplacer(
-					"path: testdata/fuzz/\n", "path: \""+uploadGlob+"\"\n",
-					"if: always()\n", "if: failure()\n",
-				).Replace(block)
-				if !haveLogs {
-					up += strings.NewReplacer(
-						"upload any fuzz-discovered corpus", "upload the per-target logs",
-						"fuzz-findings", "fuzz-logs",
-						"testdata/fuzz/", "fuzz-logs/",
-						"if: failure()", "if: always()",
-					).Replace(block)
+				p := uploadPath(b.node)
+				crasher := strings.Contains(p, "testdata/fuzz")
+				_, iv := mapGet(b.node, "if")
+				cond := ""
+				if iv != nil {
+					cond = exprText(iv)
+				}
+				top, with := map[string]string{}, map[string]string{}
+				if crasher {
+					if !strings.Contains(cond, "failure()") || !strings.Contains(cond, "cancelled()") {
+						top["if"] = "failure() || cancelled()"
+					}
+					if t := strings.TrimSpace(p); t == "testdata/fuzz" || t == "testdata/fuzz/" {
+						with["path"] = strconv.Quote(uploadGlob)
+					}
+				} else if !strings.Contains(cond, "always()") {
+					top["if"] = "always()"
+				}
+				up, err := patchStep(lines, b.node, b.end, top, with)
+				if err != nil {
+					return "", 0, err
+				}
+				if crasher && !haveLogs && !logsAdded {
+					logsAdded = true
+					name := "fuzz-logs"
+					if _, w := mapGet(b.node, "with"); w != nil {
+						if _, nv := mapGet(w, "name"); nv != nil {
+							name = strings.TrimSpace(nv.Value) + "-logs"
+							if strings.Contains(nv.Value, "findings") {
+								name = strings.ReplaceAll(nv.Value, "findings", "logs")
+							}
+						}
+					}
+					logs, err := patchStep(lines, b.node, b.end,
+						map[string]string{"if": "always()", "name": "upload the per-target logs"},
+						map[string]string{"path": "fuzz-logs/", "name": strconv.Quote(name)})
+					if err != nil {
+						return "", 0, err
+					}
+					up += logs
 				}
 				edits[b.start] = edit{b.end, up}
 			}
 		}
-		for i := bs[0].start; i < jobEnd; i++ {
+		if wide := widePermissions(top); wide {
+			if pk, _ := mapGet(job, "permissions"); pk == nil {
+				if sk, _ := mapGet(job, "steps"); sk != nil && steps.Style&yaml.FlowStyle == 0 && sk.Line-1 < len(lines) {
+					pad := strings.Repeat(" ", sk.Column-1)
+					lines[sk.Line-1] = pad + "permissions:\n" + pad + "  contents: read\n" + lines[sk.Line-1]
+				}
+			}
+		}
+		for i := bs[0].start; i < bs[len(bs)-1].end; i++ {
 			if m := oldGoVersion.FindString(lines[i]); m != "" {
 				lines[i] = strings.Replace(lines[i], m, "go-version: '1.27.4'", 1)
 			}
@@ -491,11 +743,6 @@ func rewriteWorkflowFor(src string, targets int) (string, int, error) {
 	}
 	if replaced == 0 {
 		return src, 0, nil
-	}
-	// a workflow with no top-level permissions runs with the repository default
-	// token; the template reads the contents and nothing else.
-	if pk, _ := mapGet(top, "permissions"); pk == nil && jobsKey != nil && jobsKey.Line-1 < len(lines) {
-		lines[jobsKey.Line-1] = "permissions:\n  contents: read\n" + lines[jobsKey.Line-1]
 	}
 	var sb strings.Builder
 	for i := 0; i < len(lines); {
@@ -513,6 +760,13 @@ func rewriteWorkflowFor(src string, targets int) (string, int, error) {
 	// never hand back a file that does not parse
 	if err := reparse(res); err != nil {
 		return "", 0, fmt.Errorf("the rewritten workflow does not parse (%v): edit the file by hand", err)
+	}
+	// ⛔ never drop what was there: every top-level key and job key of the input
+	// must still be in the output, or the file is refused.
+	if lost, err := checkKeys(src, res); err != nil {
+		return "", 0, fmt.Errorf("the rewritten workflow does not parse (%v): edit the file by hand", err)
+	} else if lost != "" {
+		return "", 0, fmt.Errorf("the rewrite would drop %q: edit the file by hand", lost)
 	}
 	return res, replaced, nil
 }
@@ -563,7 +817,7 @@ Exit status: 0 changed (or would change), 1 nothing to change, 2 could not.`,
 			stillBad := false
 			switch {
 			case errors.Is(err, os.ErrNotExist):
-				res = freshWorkflowFor(len(ts), ciCGO(dir))
+				res = freshWorkflowFor(len(ts))
 				fmt.Fprintf(out, "create %s (%d targets)\n", path, len(ts))
 			case err != nil:
 				return &exitError{2, err}
