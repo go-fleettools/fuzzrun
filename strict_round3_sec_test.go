@@ -154,6 +154,21 @@ func TestRewriteReturnsNothingWhenTheGainCheckCannotRead(t *testing.T) {
 	}
 }
 
+// a jobs: or a job that is not a mapping: a changed value is a gain, an equal one is not.
+func TestGainedKeyOnScalarJobs(t *testing.T) {
+	for _, c := range []struct{ before, after, want string }{
+		{"jobs: x\n", "jobs: y\n", "jobs"},
+		{"jobs: x\n", "jobs: x\n", ""},
+		{"jobs:\n  a: 1\n", "jobs:\n  a: 2\n", "jobs.a"},
+		{"jobs:\n  a: 1\n", "jobs:\n  a: 1\n", ""},
+	} {
+		got, err := gainedKey(c.before, c.after)
+		if err != nil || got != c.want {
+			t.Errorf("%q -> %q: gained %q (%v), want %q", c.before, c.after, got, err, c.want)
+		}
+	}
+}
+
 func TestAuditRefusesAJobWithWidePermissions(t *testing.T) {
 	for _, p := range []string{"write-all", "{contents: read, id-token: write}", "{contents: read, packages: write}", "{actions: write}"} {
 		src := base("permissions:\n  contents: read\n", "    permissions: "+p+"\n", "", "", crasherUpload)

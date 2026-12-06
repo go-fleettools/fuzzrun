@@ -607,13 +607,25 @@ func extraCommand(run string) string {
 	return ""
 }
 
+// dropsCommand: a go test -fuzz step whose run: also runs another command, which
+// the one-line strict step would drop silently.
+func dropsCommand(st *yaml.Node, run string) error {
+	if !isGoTestFuzz(st) {
+		return nil
+	}
+	if extra := extraCommand(run); extra != "" {
+		return fmt.Errorf("the run: also runs %q, which the one-line strict step would drop silently: edit it by hand", extra)
+	}
+	return nil
+}
+
 // strictCommand is the run: that replaces step st.
 func strictCommand(st *yaml.Node) (string, error) {
 	run := stepField(st, "run")
+	if err := dropsCommand(st, run); err != nil {
+		return "", err
+	}
 	if isGoTestFuzz(st) {
-		if extra := extraCommand(run); extra != "" {
-			return "", fmt.Errorf("the run: also runs %q, which the one-line strict step would drop silently: edit it by hand", extra)
-		}
 		return strictLine, nil
 	}
 	args, err := carriedArgs(run)
