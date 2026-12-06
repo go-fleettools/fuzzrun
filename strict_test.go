@@ -386,7 +386,7 @@ func TestGeneratedWorkflowIsStrict(t *testing.T) {
 	if !strings.Contains(freshWorkflow, "fuzzrun@"+fuzzrunVersion) || fuzzrunVersion < "v0.10.0" {
 		t.Fatalf("pin %s", fuzzrunVersion)
 	}
-	if !strings.Contains(freshWorkflow, "permissions:\n  contents: read\n") || !strings.Contains(freshWorkflow, "persist-credentials: false") {
+	if !strings.Contains(freshWorkflow, "    permissions:\n      contents: read\n") || !strings.Contains(freshWorkflow, "persist-credentials: false") {
 		t.Fatal("freshWorkflow must be least-privilege")
 	}
 }

@@ -47,7 +47,9 @@ func TestClassifySeparatesTheDeadlineFromACrash(t *testing.T) {
 		{"a crasher that also hit the deadline", crashThenDeadline, vCrash},
 		{"a plain failure", plainFail, vFail},
 	} {
-		got, corpus := classify(c.out, "./structured")
+		var got verdict
+		var corpus string
+		noPanic(t, c.name, func() { got, corpus = classify(c.out, "./structured") })
 		if got != c.want {
 			t.Errorf("%s: got %s, want %s", c.name, got, c.want)
 		}

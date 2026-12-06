@@ -136,7 +136,7 @@ func TestRewriteWorkflowLayoutGuardsSayWhich(t *testing.T) {
 		t.Errorf("one-line steps: %v", err)
 	}
 	upload := "jobs:\n  a:\n    steps: [{run: x}, {name: 'upload any fuzz-discovered corpus'}, {run: 'go test -fuzz F .'}]\n"
-	if _, _, err := rewriteWorkflow(upload); err == nil || strings.Contains(err.Error(), "flow-style or one-line") || !strings.Contains(err.Error(), "layout cannot be rewritten") {
+	if _, _, err := rewriteWorkflow(upload); err == nil || strings.Contains(err.Error(), "flow-style or one-line") || !strings.Contains(err.Error(), "flow style cannot be rewritten") {
 		t.Errorf("one-line upload step: %v", err)
 	}
 	// a flow step on its own line: rebuildStep refuses it, not the range guards.
