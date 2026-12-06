@@ -283,8 +283,12 @@ func TestRewriteUploadRefusals(t *testing.T) {
 	// nothing and the logs step is the one that meets the flow with:.
 	logs := wfHead + "    steps:\n" + fuzz +
 		"      - uses: actions/upload-artifact@v4\n        if: failure() || cancelled()\n        with: {name: x, path: \"**/testdata/fuzz/**\"}\n"
-	_, _, err = rewriteLF(logs, 1)
-	wantErr(t, "logs with", err, "with: of the step")
+	// The logs step is built from a template, not cloned from the crasher step, so
+	// the crasher's flow with: cannot make it fail (and its id:/env: are not copied).
+	out, _, err := rewriteLF(logs, 1)
+	if err != nil || !strings.Contains(out, "path: fuzz-logs/") {
+		t.Errorf("a template logs step needs no patch of the crasher's with: %v\n%s", err, out)
+	}
 }
 
 func TestRefuseSymlinksReadError(t *testing.T) {

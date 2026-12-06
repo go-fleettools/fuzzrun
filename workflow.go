@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -403,6 +404,29 @@ func patchWith(chunk []string, w *yaml.Node, base int, set map[string]string) ([
 	return out, nil
 }
 
+// logsStep is the logs upload written beside the crasher upload st: the template
+// step with st's pinned `uses:` and nothing else of st (an id:, an env: with a
+// secret, retention-days and the like stay on the crasher step only).
+var plainUses = regexp.MustCompile(`^[A-Za-z0-9_./@-]+$`)
+
+func logsStep(lines []string, st *yaml.Node, name string) string {
+	first := lines[st.Line-1]
+	indent := len(first) - len(strings.TrimLeft(first, " "))
+	kpad := strings.Repeat(" ", st.Content[0].Column-1)
+	_, u := mapGet(st, "uses")
+	uses := strings.TrimSpace(u.Value)
+	if !plainUses.MatchString(uses) {
+		uses = strconv.Quote(uses)
+	}
+	return strings.Repeat(" ", indent) + "- name: upload the per-target logs\n" +
+		kpad + "if: always()\n" +
+		kpad + "uses: " + uses + "\n" +
+		kpad + "with:\n" +
+		kpad + "  name: " + strconv.Quote(name) + "\n" +
+		kpad + "  path: fuzz-logs/\n" +
+		kpad + "  if-no-files-found: ignore\n"
+}
+
 func sortedKeys(m map[string]string) []string {
 	ks := make([]string, 0, len(m))
 	for k := range m {
@@ -436,14 +460,7 @@ func stepBlockEnd(lines []string, st *yaml.Node, limit int) int {
 // of its own more than the contents read the fuzz job needs.
 func widePermissions(top *yaml.Node) bool {
 	pk, pv := mapGet(top, "permissions")
-	switch {
-	case pk == nil:
-		return true
-	case pv.Kind == yaml.ScalarNode:
-		return strings.TrimSpace(pv.Value) == "write-all"
-	}
-	_, c := mapGet(pv, "contents")
-	return c != nil && strings.TrimSpace(c.Value) == "write"
+	return pk == nil || permsWide(pv)
 }
 
 // keyPaths lists the keys of a workflow that a rewrite must not lose: the
@@ -480,6 +497,75 @@ func keyPaths(src string) ([]string, error) {
 // checkKeys is lostKey, replaceable by a test that needs the refusal itself.
 var checkKeys = lostKey
 
+// checkGained is gainedKey, replaceable by a test that needs the refusal itself.
+var checkGained = gainedKey
+
+// gainedKey compares the parsed workflows before and after the rewrite, steps
+// aside, and returns the path of the first thing after has that before did not:
+// a new key, or a value that changed. The only additions the rewrite makes are a
+// job's timeout-minutes and a job-level `permissions: contents: read`. Text that
+// was inside a scalar before and is a key after (an under-indented continuation
+// line of a multi-line run:) is such a gain, and so is a widened permission.
+func gainedKey(before, after string) (string, error) {
+	var b, a map[string]any
+	if err := yaml.Unmarshal([]byte(before), &b); err != nil {
+		return "", err
+	}
+	if err := yaml.Unmarshal([]byte(after), &a); err != nil {
+		return "", err
+	}
+	for _, k := range sortedAny(a) {
+		bv, had := b[k]
+		if k != "jobs" || !had {
+			if !had || !reflect.DeepEqual(bv, a[k]) {
+				return k, nil
+			}
+			continue
+		}
+		bj, bok := bv.(map[string]any)
+		aj, aok := a[k].(map[string]any)
+		if !bok || !aok {
+			if !reflect.DeepEqual(bv, a[k]) {
+				return k, nil
+			}
+			continue
+		}
+		for _, id := range sortedAny(aj) {
+			bjob, hadJob := bj[id].(map[string]any)
+			ajob, ok := aj[id].(map[string]any)
+			if !hadJob || !ok {
+				if !reflect.DeepEqual(bj[id], aj[id]) {
+					return "jobs." + id, nil
+				}
+				continue
+			}
+			for _, jk := range sortedAny(ajob) {
+				if jk == "steps" {
+					continue
+				}
+				v, had := bjob[jk]
+				switch {
+				case had && reflect.DeepEqual(v, ajob[jk]):
+				case !had && jk == "timeout-minutes":
+				case !had && jk == "permissions" && reflect.DeepEqual(ajob[jk], map[string]any{"contents": "read"}):
+				default:
+					return "jobs." + id + "." + jk, nil
+				}
+			}
+		}
+	}
+	return "", nil
+}
+
+func sortedAny(m map[string]any) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
 // lostKey returns the first key of before that after no longer has, or "".
 func lostKey(before, after string) (string, error) {
 	b, err := keyPaths(before)
@@ -502,10 +588,32 @@ func lostKey(before, after string) (string, error) {
 	return "", nil
 }
 
+// extraCommand returns the first command of a go test -fuzz run: that is neither
+// a fuzz segment, nor blank, a comment, `set ...` or `true`: the strict step
+// replaces the whole run:, so such a command would be lost without a word.
+func extraCommand(run string) string {
+	script := strings.ReplaceAll(run, "\\\n", " ")
+	for _, line := range strings.Split(script, "\n") {
+		for _, seg := range cmdSep.Split(strings.TrimSpace(line), -1) {
+			seg = strings.TrimSpace(seg)
+			switch {
+			case seg == "", seg == "true", strings.HasPrefix(seg, "#"), strings.HasPrefix(seg, "set "):
+			case strings.HasPrefix(seg, "go test") && strings.Contains(seg, "-fuzz"):
+			default:
+				return seg
+			}
+		}
+	}
+	return ""
+}
+
 // strictCommand is the run: that replaces step st.
 func strictCommand(st *yaml.Node) (string, error) {
 	run := stepField(st, "run")
 	if isGoTestFuzz(st) {
+		if extra := extraCommand(run); extra != "" {
+			return "", fmt.Errorf("the run: also runs %q, which the one-line strict step would drop silently: edit it by hand", extra)
+		}
 		return strictLine, nil
 	}
 	args, err := carriedArgs(run)
@@ -658,6 +766,14 @@ func rewriteLFRaw(src string, targets int) (string, int, error) {
 				}
 				replaced++
 				txt := ""
+				if inserted && isGoTestFuzz(b.node) {
+					if _, hasIf := mapGet(b.node, "if"); hasIf != nil {
+						return "", 0, fmt.Errorf("line %d: this fuzz step has an if: that would be dropped with the step: edit it by hand", b.node.Line)
+					}
+					if extra := extraCommand(stepField(b.node, "run")); extra != "" {
+						return "", 0, fmt.Errorf("line %d: the run: also runs %q, which would be dropped with the step: edit it by hand", b.node.Line, extra)
+					}
+				}
 				if !inserted || !isGoTestFuzz(b.node) {
 					cmd, err := strictCommand(b.node)
 					if err != nil {
@@ -692,13 +808,13 @@ func rewriteLFRaw(src string, targets int) (string, int, error) {
 				}
 				top, with := map[string]string{}, map[string]string{}
 				if crasher {
-					if !strings.Contains(cond, "failure()") || !strings.Contains(cond, "cancelled()") {
+					if c := strings.Join(strings.Fields(cond), " "); !crasherIfOK(c) || c == "always()" {
 						top["if"] = "failure() || cancelled()"
 					}
 					if t := strings.TrimSpace(p); t == "testdata/fuzz" || t == "testdata/fuzz/" {
 						with["path"] = strconv.Quote(uploadGlob)
 					}
-				} else if !strings.Contains(cond, "always()") {
+				} else if !logsIfOK(cond) {
 					top["if"] = "always()"
 				}
 				up, err := patchStep(lines, b.node, b.end, top, with)
@@ -716,13 +832,7 @@ func rewriteLFRaw(src string, targets int) (string, int, error) {
 							}
 						}
 					}
-					logs, err := patchStep(lines, b.node, b.end,
-						map[string]string{"if": "always()", "name": "upload the per-target logs"},
-						map[string]string{"path": "fuzz-logs/", "name": strconv.Quote(name)})
-					if err != nil {
-						return "", 0, err
-					}
-					up += logs
+					up += logsStep(lines, b.node, name)
 				}
 				edits[b.start] = edit{b.end, up}
 			}
@@ -767,6 +877,13 @@ func rewriteLFRaw(src string, targets int) (string, int, error) {
 		return "", 0, fmt.Errorf("the rewritten workflow does not parse (%v): edit the file by hand", err)
 	} else if lost != "" {
 		return "", 0, fmt.Errorf("the rewrite would drop %q: edit the file by hand", lost)
+	}
+	// ⛔ and never gain what was not there: text that was inside a scalar before
+	// (a quoted run: continued on an under-indented line) must not become a key.
+	if gained, err := checkGained(src, res); err != nil {
+		return "", 0, fmt.Errorf("the rewritten workflow does not parse (%v): edit the file by hand", err)
+	} else if gained != "" {
+		return "", 0, fmt.Errorf("the rewrite would add or change %q: edit the file by hand", gained)
 	}
 	return res, replaced, nil
 }

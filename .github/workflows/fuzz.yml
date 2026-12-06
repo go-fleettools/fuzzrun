@@ -40,7 +40,7 @@ jobs:
       - name: fuzz every target (found by parsing, not listed)
         run: go run github.com/go-fleettools/fuzzrun@v0.10.0 run --time 3m --jobs 2 --parallel 2 --logs fuzz-logs
       - name: upload any fuzz-discovered corpus
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: fuzz-findings-${{ matrix.arch }}

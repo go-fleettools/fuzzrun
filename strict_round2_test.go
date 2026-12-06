@@ -263,8 +263,8 @@ func TestRewritePermissionsAreOnTheFuzzJob(t *testing.T) {
 		}
 	})
 	t.Run("the job has its own", func(t *testing.T) {
-		got := rewriteOK(t, base("permissions: write-all\n", "    permissions:\n      contents: read\n      issues: write\n", "", "", crasherUpload))
-		if strings.Count(got, "permissions:") != 2 || !strings.Contains(got, "      issues: write\n") {
+		got := rewriteOK(t, base("permissions: write-all\n", "    permissions:\n      contents: read\n      issues: read\n", "", "", crasherUpload))
+		if strings.Count(got, "permissions:") != 2 || !strings.Contains(got, "      issues: read\n") {
 			t.Errorf("the job's own permissions changed:\n%s", got)
 		}
 	})
