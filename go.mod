@@ -18,7 +18,10 @@ module github.com/go-fleettools/fuzzrun
 // its gomod manager SEES this directive — the dependency dashboard lists it
 // under "Detected Dependencies" — yet offers nothing for it. The gate for that
 // belongs on a clock, as modfloor beside the nightly vulnscan sweep.
-go 1.27.4
+//
+// Raised to 1.27.5 on 2026-12-10 for GO-2026-7038 (reachable, stdlib Unmarshal),
+// plus GO-2026-7037, 7039, 7049, 7051, 7052 — fix RELEASED in 1.27.5.
+go 1.27.5
 
 require (
 	github.com/spf13/cobra v1.10.2
