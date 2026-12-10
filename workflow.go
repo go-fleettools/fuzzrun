@@ -23,7 +23,7 @@ import (
 // TestPinIsTheBuildVersion refuses a binary built from a release tag whose
 // version differs from the constant. ghrelease tags the merged commit, so a
 // release cut with another number fails that test on the tag's own CI.
-const fuzzrunVersion = "v0.12.0"
+const fuzzrunVersion = "v0.13.0"
 
 // uploadGlob collects the crasher inputs of EVERY package: `go test -fuzz` writes
 // a failing input to <package dir>/testdata/fuzz/<Target>/<hash>, not only to the
