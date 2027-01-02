@@ -25,8 +25,8 @@ go 1.27.5
 
 require (
 	github.com/spf13/cobra v1.10.2
-	golang.org/x/mod v0.43.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/mod v0.44.0
+	golang.org/x/sys v0.51.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
